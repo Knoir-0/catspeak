@@ -1,0 +1,22 @@
+[tools]
+java = "21"
+
+[tasks.build]
+description = "Build the debug APK"
+run = "./gradlew assembleDebug"
+
+[tasks.test]
+description = "Run local unit tests"
+run = "./gradlew testDebugUnitTest"
+
+[tasks.install]
+description = "Install the debug APK on a connected device or emulator"
+run = "./gradlew installDebug"
+
+[tasks.lint]
+description = "Run Android Lint checks"
+run = "./gradlew lintDebug"
+
+[tasks.clean]
+description = "Clean Gradle build outputs"
+run = "./gradlew clean"
