@@ -3,7 +3,7 @@ package dev.knoir.catspeak.ml
 import kotlin.math.exp
 
 enum class PredictionSource(val displayLabel: String) {
-    BASELINE("Day-1 Acoustic"),
+    BASELINE("Acoustic"),
     PERSONALIZED("Personal Model"),
 }
 

@@ -95,30 +95,23 @@ fun TranslateScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            val badgeActive = if (isMultiCat) uiState.voiceIdMetrics.isActive else uiState.modelMetrics.isActive
-            Surface(
-                color = if (badgeActive) {
-                    MaterialTheme.colorScheme.secondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant
-                },
-                shape = RoundedCornerShape(20.dp),
-            ) {
-                Text(
-                    text = when {
-                        isMultiCat && uiState.voiceIdMetrics.isActive -> "Auto-ID On"
-                        isMultiCat -> "Auto-ID Learning"
-                        uiState.modelMetrics.isActive -> "Personal (${uiState.modelMetrics.trainedClipCount})"
-                        else -> "Day-1 Offline"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (badgeActive) {
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
+            val badgeLabel = when {
+                isMultiCat && uiState.voiceIdMetrics.isActive -> "Auto-ID On"
+                !isMultiCat && uiState.modelMetrics.isActive -> "Personal (${uiState.modelMetrics.trainedClipCount})"
+                else -> null
+            }
+            if (badgeLabel != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(20.dp),
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
 
