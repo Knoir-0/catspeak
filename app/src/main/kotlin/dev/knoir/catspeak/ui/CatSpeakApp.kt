@@ -86,9 +86,11 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                 1 -> LibraryScreen(
                     uiState = uiState,
                     playingClipId = playingClipId,
+                    speakingId = speakingId,
                     onSelectCat = viewModel::selectCat,
                     onAddCat = { name, personality -> viewModel.addCat(name, personality) },
                     onTogglePlay = viewModel::togglePlay,
+                    onToggleSpeak = viewModel::toggleSpeakTranslation,
                     onRelabelClip = viewModel::confirmClipIntent,
                     onReassignClipCat = { clipId, catId ->
                         viewModel.reassignClipToCat(clipId, catId, switchToTargetCat = false)
