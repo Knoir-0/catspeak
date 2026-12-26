@@ -2,6 +2,7 @@ package dev.knoir.catspeak
 
 import dev.knoir.catspeak.audio.ConversationSensitivity
 import dev.knoir.catspeak.audio.DemoMeowGenerator
+import dev.knoir.catspeak.audio.FelineAudioPreprocessor
 import dev.knoir.catspeak.audio.LiveMeowSegmenter
 import dev.knoir.catspeak.audio.MeowAcousticGate
 import dev.knoir.catspeak.audio.WavUtils
@@ -16,6 +17,7 @@ import java.io.File
 import kotlin.io.path.createTempDirectory
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 class LiveMeowDetectorTest {
@@ -168,5 +170,128 @@ class LiveMeowDetectorTest {
         assertEquals(ConversationSensitivity.NORMAL, ConversationSensitivity.QUIET.next())
         assertEquals(ConversationSensitivity.NOISY, ConversationSensitivity.NORMAL.next())
         assertEquals(ConversationSensitivity.QUIET, ConversationSensitivity.NOISY.next())
+    }
+
+    @Test
+    fun bandPassAttenuatesLowRumbleAndPreservesFelineBand() {
+        val sr = WavUtils.SAMPLE_RATE
+        val n = sr / 2 // 0.5s
+        val lowRumble = FloatArray(n) { i -> (sin(2.0 * PI * 80.0 * i / sr) * 0.4).toFloat() }
+        val catTone = FloatArray(n) { i -> (sin(2.0 * PI * 650.0 * i / sr) * 0.4).toFloat() }
+
+        val filteredRumble = FelineAudioPreprocessor.bandPass(lowRumble, sr)
+        val filteredCat = FelineAudioPreprocessor.bandPass(catTone, sr)
+
+        // Skip initial 40 ms filter settling transient
+        val start = sr / 25
+        val rumbleRms = rmsOf(filteredRumble, start)
+        val catRms = rmsOf(filteredCat, start)
+
+        assertTrue("Expected 80 Hz rumble to be heavily attenuated (got $rumbleRms)", rumbleRms < 0.04f)
+        assertTrue("Expected 650 Hz cat tone to be preserved (got $catRms)", catRms > 0.24f)
+    }
+
+    @Test
+    fun normalizeForAnalysisBoostsQuietMeowWithoutBoostingSilence() {
+        val sr = WavUtils.SAMPLE_RATE
+        val silence = FloatArray(sr / 2) { 0.0005f * sin(2.0 * PI * 500.0 * it / sr).toFloat() }
+        val normSilence = FelineAudioPreprocessor.normalizeForAnalysis(silence, sr)
+        assertEquals(1f, normSilence.appliedGain, 0.01f)
+
+        val quietMeow = FloatArray(sr / 2) { i ->
+            if (i in (sr / 5)..(sr / 5 + sr / 8)) {
+                (sin(2.0 * PI * 580.0 * i / sr) * 0.016).toFloat()
+            } else {
+                0f
+            }
+        }
+        val normQuiet = FelineAudioPreprocessor.normalizeForAnalysis(quietMeow, sr)
+        assertTrue("Expected quiet meow to be boosted (gain=${normQuiet.appliedGain})", normQuiet.appliedGain > 3f)
+        assertTrue("Expected normalized active RMS near target", normQuiet.normalizedActiveRms >= 0.08f)
+    }
+
+    @Test
+    fun segmenterIgnoresLowFrequencyRoomRumble() {
+        val segmenter = LiveMeowSegmenter(
+            sampleRate = WavUtils.SAMPLE_RATE,
+            initialSensitivity = ConversationSensitivity.QUIET,
+        )
+        var phase = 0.0
+        var everCaptured = false
+        repeat(40) {
+            val (chunk, nextPhase) = sineChunk(85f, 0.30f, sampleCount = 256, startPhase = phase)
+            phase = nextPhase
+            val step = segmenter.processChunk(chunk)
+            if (step.isCapturing || step.completedClip != null) everCaptured = true
+        }
+        assertFalse("85 Hz room rumble should not trigger capture", everCaptured)
+    }
+
+    @Test
+    fun quickAndQuietMeowPassesEndToEndSegmenterAndGate() {
+        val sr = WavUtils.SAMPLE_RATE
+        val segmenter = LiveMeowSegmenter(
+            sampleRate = sr,
+            initialSensitivity = ConversationSensitivity.NORMAL,
+            preRollMs = 200,
+            hangMs = 240,
+            minVoiceMs = 80,
+        )
+
+        // Warm up pre-roll with low-level room rumble (80 Hz @ 0.08 amplitude)
+        var rumblePhase = 0.0
+        repeat(15) {
+            val (chunk, nextPhase) = sineChunk(80f, 0.08f, sampleCount = 256, startPhase = rumblePhase)
+            rumblePhase = nextPhase
+            segmenter.processChunk(chunk)
+        }
+
+        // Feed a quick (~112 ms = 7 chunks of 16 ms) and quiet (~0.020 amplitude) 640 Hz chirp
+        // overlaid on top of the 80 Hz room rumble
+        var meowPhase = 0.0
+        val meowStep = 2.0 * PI * 640.0 / sr
+        val rumbleStep = 2.0 * PI * 80.0 / sr
+        repeat(7) {
+            val chunk = ShortArray(256)
+            for (i in 0 until 256) {
+                val sample = sin(meowPhase) * 0.020 + sin(rumblePhase) * 0.08
+                chunk[i] = (sample * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                meowPhase += meowStep
+                rumblePhase += rumbleStep
+            }
+            segmenter.processChunk(chunk)
+        }
+
+        // Feed room rumble until hang-time finishes
+        var emitted: ShortArray? = null
+        repeat(24) {
+            val (chunk, nextPhase) = sineChunk(80f, 0.08f, sampleCount = 256, startPhase = rumblePhase)
+            rumblePhase = nextPhase
+            val step = segmenter.processChunk(chunk)
+            if (step.completedClip != null) emitted = step.completedClip
+        }
+
+        val captured = requireNotNull(emitted) { "Expected quick, quiet meow to be captured by segmenter" }
+
+        val floatSamples = FloatArray(captured.size) { i -> captured[i] / 32768f }
+        val analysis = AudioAnalyzer.analyzeSamples(floatSamples, sr)
+        val gate = MeowAcousticGate.evaluate(analysis)
+        assertTrue(
+            "Expected quick, quiet meow to pass acoustic gate, got: ${gate.reason} " +
+                "(dur=${analysis.activeDurationSec}, rms=${analysis.rmsEnergy}, " +
+                "pitch=${analysis.meanPitchHz}, voiced=${analysis.voicedRatio})",
+            gate.passed,
+        )
+        assertTrue("Expected detected pitch near 640 Hz, got ${analysis.meanPitchHz}", analysis.meanPitchHz in 560f..720f)
+    }
+
+    private fun rmsOf(samples: FloatArray, startIdx: Int): Float {
+        var sumSq = 0.0
+        val count = samples.size - startIdx
+        for (i in startIdx until samples.size) {
+            val v = samples[i].toDouble()
+            sumSq += v * v
+        }
+        return sqrt(sumSq / count).toFloat()
     }
 }

@@ -23,21 +23,21 @@ enum class ConversationSensitivity(
 ) {
     QUIET(
         displayName = "Quiet",
-        startMultiplier = 2.6f,
-        minStartRms = 0.018f,
-        endMultiplier = 1.6f,
+        startMultiplier = 2.2f,
+        minStartRms = 0.006f,
+        endMultiplier = 1.4f,
     ),
     NORMAL(
         displayName = "Normal",
-        startMultiplier = 3.2f,
-        minStartRms = 0.026f,
-        endMultiplier = 1.8f,
+        startMultiplier = 2.7f,
+        minStartRms = 0.010f,
+        endMultiplier = 1.55f,
     ),
     NOISY(
         displayName = "Noisy",
-        startMultiplier = 4.2f,
-        minStartRms = 0.042f,
-        endMultiplier = 2.2f,
+        startMultiplier = 3.5f,
+        minStartRms = 0.020f,
+        endMultiplier = 1.9f,
     );
 
     fun next(): ConversationSensitivity {
@@ -56,12 +56,12 @@ data class MeowGateResult(
  * and low-pitched non-feline sounds before saving or translating a live-clipped candidate.
  */
 object MeowAcousticGate {
-    const val MIN_ACTIVE_DURATION_SEC = 0.14f
+    const val MIN_ACTIVE_DURATION_SEC = 0.075f
     const val MAX_ACTIVE_DURATION_SEC = 3.8f
-    const val MIN_FELINE_PITCH_HZ = 210f
-    const val MAX_FELINE_PITCH_HZ = 1450f
-    const val MIN_VOICED_RATIO = 0.22f
-    const val MIN_RMS_ENERGY = 0.012f
+    const val MIN_FELINE_PITCH_HZ = 205f
+    const val MAX_FELINE_PITCH_HZ = 1550f
+    const val MIN_VOICED_RATIO = 0.20f
+    const val MIN_RMS_ENERGY = 0.0035f
 
     fun evaluate(analysis: AcousticAnalysis): MeowGateResult {
         if (analysis.activeDurationSec < MIN_ACTIVE_DURATION_SEC) {
@@ -97,20 +97,23 @@ data class SegmenterStepResult(
 /**
  * Pure-Kotlin streaming VAD + ring-buffer segmenter for continuous meow detection.
  *
- * - Keeps a 300 ms pre-roll ring buffer so the onset of a meow is never clipped.
- * - Adapts to the room noise floor while idle.
- * - Holds capture open for 500 ms of hang time so multi-burst meows stay together.
+ * - Runs a feline-band (210 Hz – 3800 Hz) biquad band-pass filter on the detection path
+ *   so low-frequency room rumble does not mask quiet meows or inflate the noise floor.
+ * - Keeps a 300 ms pre-roll ring buffer of raw PCM so the onset of a meow is never clipped.
+ * - Adapts to the in-band room noise floor while idle.
+ * - Holds capture open for 420 ms of hang time so multi-burst meows stay together.
  * - Supports half-duplex gating (e.g. while TTS is speaking) plus a 400 ms post-gate cooldown.
  */
 class LiveMeowSegmenter(
     private val sampleRate: Int = WavUtils.SAMPLE_RATE,
     initialSensitivity: ConversationSensitivity = ConversationSensitivity.NORMAL,
     preRollMs: Int = 300,
-    hangMs: Int = 500,
-    minVoiceMs: Int = 160,
+    hangMs: Int = 420,
+    minVoiceMs: Int = 80,
     maxClipMs: Int = 3500,
     postGateCooldownMs: Int = 400,
 ) {
+    private val bandPassFilter = FelineBandPassFilter(sampleRate)
     private val preRollCapacity = (sampleRate * preRollMs) / 1000
     private val hangLimitSamples = (sampleRate * hangMs) / 1000
     private val minVoiceSamples = (sampleRate * minVoiceMs) / 1000
@@ -127,7 +130,7 @@ class LiveMeowSegmenter(
     private var silentHangSamples = 0
     private var capturing = false
 
-    private var noiseFloorRms = 0.008f
+    private var noiseFloorRms = 0.003f
     @Volatile
     private var sensitivity: ConversationSensitivity = initialSensitivity
 
@@ -145,18 +148,21 @@ class LiveMeowSegmenter(
         if (isGated) {
             gated = true
             cooldownRemainingSamples = cooldownLimitSamples
+            bandPassFilter.reset()
             resetCaptureLocked()
         } else if (gated) {
             gated = false
             cooldownRemainingSamples = cooldownLimitSamples
+            bandPassFilter.reset()
         }
     }
 
     fun reset() {
         resetCaptureLocked()
+        bandPassFilter.reset()
         preRollWritePos = 0
         preRollFilled = 0
-        noiseFloorRms = 0.008f
+        noiseFloorRms = 0.003f
         cooldownRemainingSamples = 0
     }
 
@@ -165,26 +171,29 @@ class LiveMeowSegmenter(
             return SegmenterStepResult(0f, 0f, capturing, gated || cooldownRemainingSamples > 0, null)
         }
         val chunk = if (count == samples.size) samples else samples.copyOf(count)
-        val rms = computeRms(chunk)
-        val amplitude = (rms * 4.5f).coerceIn(0f, 1f)
+        val rawRms = computeRms(chunk)
+        val bandChunk = bandPassFilter.processChunk(chunk, chunk.size)
+        val bandRms = computeRmsFloat(bandChunk)
+        val bandRatio = if (rawRms > 1e-5f) (bandRms / rawRms).coerceIn(0f, 1.5f) else 0f
+        val amplitude = (bandRms * 7.5f).coerceIn(0f, 1f)
 
         // Half-duplex gate while TTS or clip playback is active (+ post-speech cooldown)
         if (gated) {
             resetCaptureLocked()
-            return SegmenterStepResult(rms, amplitude, isCapturing = false, isGated = true, completedClip = null)
+            return SegmenterStepResult(bandRms, amplitude, isCapturing = false, isGated = true, completedClip = null)
         }
         if (cooldownRemainingSamples > 0) {
             cooldownRemainingSamples = (cooldownRemainingSamples - chunk.size).coerceAtLeast(0)
             appendPreRoll(chunk)
-            return SegmenterStepResult(rms, amplitude, isCapturing = false, isGated = true, completedClip = null)
+            return SegmenterStepResult(bandRms, amplitude, isCapturing = false, isGated = true, completedClip = null)
         }
 
         val sens = sensitivity
         val startThreshold = maxOf(sens.minStartRms, noiseFloorRms * sens.startMultiplier)
-        val endThreshold = maxOf(sens.minStartRms * 0.55f, noiseFloorRms * sens.endMultiplier)
+        val endThreshold = maxOf(sens.minStartRms * 0.50f, noiseFloorRms * sens.endMultiplier)
 
         if (!capturing) {
-            if (rms >= startThreshold) {
+            if (bandRms >= startThreshold && bandRatio >= MIN_IN_BAND_RATIO) {
                 capturing = true
                 activeChunks.clear()
                 activeTotalSamples = 0
@@ -198,18 +207,18 @@ class LiveMeowSegmenter(
                 }
                 activeChunks.add(chunk)
                 activeTotalSamples += chunk.size
-                return SegmenterStepResult(rms, amplitude, isCapturing = true, isGated = false, completedClip = null)
+                return SegmenterStepResult(bandRms, amplitude, isCapturing = true, isGated = false, completedClip = null)
             } else {
-                // Adapt ambient room noise floor gently when idle
-                noiseFloorRms = (noiseFloorRms * 0.96f + rms * 0.04f).coerceIn(0.003f, 0.06f)
+                // Adapt ambient in-band room noise floor gently when idle
+                noiseFloorRms = (noiseFloorRms * 0.96f + bandRms * 0.04f).coerceIn(0.0012f, 0.04f)
                 appendPreRoll(chunk)
-                return SegmenterStepResult(rms, amplitude, isCapturing = false, isGated = false, completedClip = null)
+                return SegmenterStepResult(bandRms, amplitude, isCapturing = false, isGated = false, completedClip = null)
             }
         } else {
             activeChunks.add(chunk)
             activeTotalSamples += chunk.size
 
-            if (rms >= endThreshold) {
+            if (bandRms >= endThreshold) {
                 voicedSamples += chunk.size
                 silentHangSamples = 0
             } else {
@@ -228,7 +237,7 @@ class LiveMeowSegmenter(
                 resetCaptureLocked()
                 appendPreRoll(chunk)
                 return SegmenterStepResult(
-                    rms = rms,
+                    rms = bandRms,
                     amplitude = amplitude,
                     isCapturing = false,
                     isGated = false,
@@ -236,7 +245,7 @@ class LiveMeowSegmenter(
                 )
             }
 
-            return SegmenterStepResult(rms, amplitude, isCapturing = true, isGated = false, completedClip = null)
+            return SegmenterStepResult(bandRms, amplitude, isCapturing = true, isGated = false, completedClip = null)
         }
     }
 
@@ -286,6 +295,20 @@ class LiveMeowSegmenter(
             sumSq += norm * norm
         }
         return sqrt(sumSq / chunk.size).toFloat()
+    }
+
+    private fun computeRmsFloat(chunk: FloatArray): Float {
+        if (chunk.isEmpty()) return 0f
+        var sumSq = 0.0
+        for (v in chunk) {
+            val d = v.toDouble()
+            sumSq += d * d
+        }
+        return sqrt(sumSq / chunk.size).toFloat()
+    }
+
+    companion object {
+        private const val MIN_IN_BAND_RATIO = 0.15f
     }
 }
 
@@ -364,7 +387,7 @@ class LiveMeowDetector {
 
         recorder.startRecording()
         listeningJob = scope.launch(Dispatchers.IO) {
-            val readBuf = ShortArray(512) // 32 ms frames at 16 kHz
+            val readBuf = ShortArray(256) // 16 ms frames at 16 kHz for responsive short-chirp capture
             val bars = ArrayDeque<Float>(WAVEFORM_BAR_COUNT)
             repeat(WAVEFORM_BAR_COUNT) { bars.addLast(0f) }
 

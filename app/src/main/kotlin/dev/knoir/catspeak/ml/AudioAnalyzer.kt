@@ -1,5 +1,6 @@
 package dev.knoir.catspeak.ml
 
+import dev.knoir.catspeak.audio.FelineAudioPreprocessor
 import dev.knoir.catspeak.audio.WavUtils
 import java.io.File
 import kotlin.math.PI
@@ -59,7 +60,7 @@ data class AcousticAnalysis(
  */
 object AudioAnalyzer {
     private const val FRAME_SIZE = 512
-    private const val HOP_SIZE = 256
+    private const val HOP_SIZE = 128
     private const val NUM_MEL_FILTERS = 26
     private const val NUM_MFCC = 13
 
@@ -70,10 +71,12 @@ object AudioAnalyzer {
 
     fun analyzeSamples(rawSamples: FloatArray, sampleRate: Int = WavUtils.SAMPLE_RATE): AcousticAnalysis {
         val totalDuration = rawSamples.size.toFloat() / sampleRate
-        val trimmed = trimSilence(rawSamples, sampleRate)
-        val activeDuration = trimmed.size.toFloat() / sampleRate
+        val filtered = FelineAudioPreprocessor.bandPass(rawSamples, sampleRate)
+        val (trimStart, trimEnd) = findActiveRange(filtered, sampleRate)
+        val trimmedFiltered = filtered.copyOfRange(trimStart, trimEnd)
+        val activeDuration = trimmedFiltered.size.toFloat() / sampleRate
 
-        if (trimmed.size < FRAME_SIZE) {
+        if (trimmedFiltered.size < FRAME_SIZE) {
             return AcousticAnalysis(
                 durationSec = totalDuration,
                 activeDurationSec = activeDuration,
@@ -82,9 +85,9 @@ object AudioAnalyzer {
                 maxPitchHz = 0f,
                 pitchSlopeHzPerSec = 0f,
                 pitchModulationHz = 0f,
-                rmsEnergy = computeRms(trimmed),
-                peakEnergy = trimmed.maxOfOrNull { abs(it) } ?: 0f,
-                zeroCrossingRate = computeZcr(trimmed),
+                rmsEnergy = computeRms(trimmedFiltered),
+                peakEnergy = trimmedFiltered.maxOfOrNull { abs(it) } ?: 0f,
+                zeroCrossingRate = computeZcr(trimmedFiltered),
                 spectralCentroidHz = 0f,
                 voicedRatio = 0f,
                 burstCount = 1,
@@ -93,35 +96,54 @@ object AudioAnalyzer {
             )
         }
 
-        val numFrames = ((trimmed.size - FRAME_SIZE) / HOP_SIZE) + 1
+        // Apply capped gain normalization on the band-passed active segment so quiet meows
+        // get clean pitch tracking and MFCCs while rawFiltered preserves true volume/urgency.
+        val normalized = FelineAudioPreprocessor.normalizeForAnalysis(trimmedFiltered, sampleRate)
+        val enhanced = normalized.samples
+
+        val numFrames = ((enhanced.size - FRAME_SIZE) / HOP_SIZE) + 1
         val hann = FloatArray(FRAME_SIZE) { i ->
             (0.5 * (1.0 - cos(2.0 * PI * i / (FRAME_SIZE - 1)))).toFloat()
         }
         val melBank = buildMelFilterBank(NUM_MEL_FILTERS, FRAME_SIZE, sampleRate)
 
+        // Precompute frame energies to determine active-frame threshold without margin dilution
+        val enhancedFrameEnergies = FloatArray(numFrames)
+        val rawFrameEnergies = FloatArray(numFrames)
+        var peakEnhancedFrameRms = 0f
+        for (f in 0 until numFrames) {
+            val start = f * HOP_SIZE
+            val eRms = computeRmsSlice(enhanced, start, FRAME_SIZE)
+            enhancedFrameEnergies[f] = eRms
+            if (eRms > peakEnhancedFrameRms) peakEnhancedFrameRms = eRms
+            rawFrameEnergies[f] = computeRmsSlice(trimmedFiltered, start, FRAME_SIZE)
+        }
+        val pitchEnergyGate = maxOf(0.012f, peakEnhancedFrameRms * 0.16f)
+
         val pitches = mutableListOf<Pair<Float, Float>>() // (timeSec, pitchHz)
         val mfccFrames = ArrayList<FloatArray>(numFrames)
         var centroidSum = 0.0
         var zcrSum = 0.0
-        var rmsSum = 0.0
-        var peakMax = 0f
-        val frameEnergies = FloatArray(numFrames)
+        var rawRmsSum = 0.0
+        var rawPeakMax = 0f
+        var activeFrameCount = 0
 
         for (f in 0 until numFrames) {
             val start = f * HOP_SIZE
-            val frame = FloatArray(FRAME_SIZE) { i -> trimmed[start + i] }
-            val rms = computeRms(frame)
-            frameEnergies[f] = rms
-            rmsSum += rms
-            for (s in frame) {
-                val a = abs(s)
-                if (a > peakMax) peakMax = a
+            val frame = FloatArray(FRAME_SIZE) { i -> enhanced[start + i] }
+            val enhancedRms = enhancedFrameEnergies[f]
+            val rawRms = rawFrameEnergies[f]
+            rawRmsSum += rawRms
+            for (i in 0 until FRAME_SIZE) {
+                val a = abs(trimmedFiltered[start + i])
+                if (a > rawPeakMax) rawPeakMax = a
             }
             zcrSum += computeZcr(frame)
 
-            // Pitch detection (cat vocal range ~160 Hz - 1400 Hz)
-            if (rms > 0.015f) {
-                val pitch = estimatePitchAutocorr(frame, sampleRate, 160f, 1400f)
+            // Pitch detection (cat vocal range ~160 Hz - 1550 Hz) on active enhanced frames
+            if (enhancedRms >= pitchEnergyGate) {
+                activeFrameCount++
+                val pitch = estimatePitchAutocorr(frame, sampleRate, 160f, 1550f)
                 if (pitch > 0f) {
                     val timeSec = (start + FRAME_SIZE / 2f) / sampleRate
                     pitches.add(timeSec to pitch)
@@ -155,17 +177,22 @@ object AudioAnalyzer {
             mfccFrames.add(computeMfcc(power, melBank))
         }
 
-        val meanRms = (rmsSum / numFrames).toFloat()
+        val meanRawRms = (rawRmsSum / numFrames).toFloat()
+        val meanEnhancedRms = (enhancedFrameEnergies.average()).toFloat()
         val meanZcr = (zcrSum / numFrames).toFloat()
         val meanCentroid = (centroidSum / numFrames).toFloat()
-        val voicedRatio = pitches.size.toFloat() / numFrames
+        val voicedRatio = if (activeFrameCount > 0) {
+            (pitches.size.toFloat() / activeFrameCount).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
 
         val meanPitch = if (pitches.isNotEmpty()) pitches.map { it.second }.average().toFloat() else 0f
         val minPitch = pitches.minOfOrNull { it.second } ?: 0f
         val maxPitch = pitches.maxOfOrNull { it.second } ?: 0f
         val pitchSlope = computeSlope(pitches)
         val pitchMod = computePitchModulation(pitches)
-        val burstCount = countBursts(frameEnergies, meanRms * 0.45f)
+        val burstCount = countBursts(enhancedFrameEnergies, meanEnhancedRms * 0.45f)
         val isTrill = pitchMod > 28f && voicedRatio > 0.35f && activeDuration < 1.2f
 
         // Summarize MFCCs (13 means + 13 stds)
@@ -194,8 +221,8 @@ object AudioAnalyzer {
         vec[2] = (maxPitch - minPitch) / 1000f
         vec[3] = (pitchSlope / 500f).coerceIn(-3f, 3f)
         vec[4] = pitchMod / 100f
-        vec[5] = meanRms
-        vec[6] = peakMax
+        vec[5] = meanRawRms
+        vec[6] = rawPeakMax
         vec[7] = meanZcr
         vec[8] = meanCentroid / 4000f
         vec[9] = burstCount.toFloat() / 4f
@@ -212,8 +239,8 @@ object AudioAnalyzer {
             maxPitchHz = maxPitch,
             pitchSlopeHzPerSec = pitchSlope,
             pitchModulationHz = pitchMod,
-            rmsEnergy = meanRms,
-            peakEnergy = peakMax,
+            rmsEnergy = meanRawRms,
+            peakEnergy = rawPeakMax,
             zeroCrossingRate = meanZcr,
             spectralCentroidHz = meanCentroid,
             voicedRatio = voicedRatio,
@@ -223,26 +250,35 @@ object AudioAnalyzer {
         )
     }
 
-    private fun trimSilence(samples: FloatArray, sampleRate: Int): FloatArray {
-        if (samples.size < 512) return samples
+    private fun findActiveRange(samples: FloatArray, sampleRate: Int): Pair<Int, Int> {
+        if (samples.size < 512) return 0 to samples.size
         val win = 256
-        val maxAbs = samples.maxOfOrNull { abs(it) } ?: 0f
-        val threshold = maxOf(0.012f, maxAbs * 0.08f)
+        val hop = win / 2
+        val numFrames = ((samples.size - win) / hop) + 1
+        val frameRms = FloatArray(numFrames) { f -> computeRmsSlice(samples, f * hop, win) }
+        val sorted = frameRms.copyOf().apply { sort() }
+        val noiseFloor = sorted[(numFrames * 0.20f).toInt().coerceIn(0, sorted.lastIndex)]
+        val peakRms = sorted.last()
+        val threshold = maxOf(0.003f, noiseFloor * 2.5f, peakRms * 0.16f)
 
-        var startIdx = 0
-        while (startIdx + win < samples.size) {
-            if (computeRmsSlice(samples, startIdx, win) >= threshold) break
-            startIdx += win / 2
+        var startFrame = 0
+        while (startFrame < numFrames && frameRms[startFrame] < threshold) {
+            startFrame++
         }
-        var endIdx = samples.size
-        while (endIdx - win > startIdx) {
-            if (computeRmsSlice(samples, endIdx - win, win) >= threshold) break
-            endIdx -= win / 2
+        var endFrame = numFrames - 1
+        while (endFrame > startFrame && frameRms[endFrame] < threshold) {
+            endFrame--
         }
-        val margin = (sampleRate * 0.04f).toInt()
+        if (startFrame >= numFrames) {
+            return 0 to samples.size
+        }
+
+        val startIdx = startFrame * hop
+        val endIdx = (endFrame * hop + win).coerceAtMost(samples.size)
+        val margin = (sampleRate * 0.02f).toInt()
         val s = (startIdx - margin).coerceAtLeast(0)
         val e = (endIdx + margin).coerceAtMost(samples.size)
-        return if (e - s >= 512) samples.copyOfRange(s, e) else samples
+        return if (e - s >= 512) s to e else 0 to samples.size
     }
 
     private fun computeRmsSlice(samples: FloatArray, start: Int, len: Int): Float {

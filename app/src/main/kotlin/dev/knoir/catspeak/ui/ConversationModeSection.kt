@@ -220,9 +220,9 @@ fun ConversationModeSection(
                             val subtitle = when {
                                 !isListening -> "Auto-clips & saves meows to Library"
                                 conv.isTranslatingClip -> "Running pitch, intent & phrasing"
-                                isCapturingMeow -> "Capturing vocalization + 500ms hang"
+                                isCapturingMeow -> "Capturing vocalization + 420ms hang"
                                 isMicGated -> "Half-duplex guard prevents echo"
-                                else -> "300ms pre-roll · Screen stays awake"
+                                else -> "Feline band-pass · 300ms pre-roll"
                             }
                             Text(
                                 text = title,
