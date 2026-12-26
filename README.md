@@ -26,6 +26,7 @@ mise install
 mise run build     # Build debug APK
 mise run test      # Run local unit tests
 mise run install   # Install on connected device / emulator
+mise run run       # Install and launch on connected device / emulator
 ```
 
 Or directly with the Gradle wrapper:

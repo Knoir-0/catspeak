@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
@@ -76,6 +77,7 @@ fun TranslateScreen(
     amplitude: Float,
     elapsedMs: Long,
     playingClipId: String?,
+    speakingId: String?,
     onAddCat: (String, CatPersonality, String?) -> Unit,
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
@@ -84,6 +86,7 @@ fun TranslateScreen(
     onConfirmIntent: (String, String) -> Unit,
     onReassignClipCat: (String, String) -> Unit,
     onTogglePlay: (String, String) -> Unit,
+    onToggleSpeak: (String, String, String?) -> Unit,
 ) {
     val context = LocalContext.current
     var showDemoOptions by remember { mutableStateOf(false) }
@@ -368,7 +371,11 @@ fun TranslateScreen(
                 cats = uiState.cats,
                 intents = uiState.intents,
                 isPlaying = playingClipId == latest.clip.id,
+                isSpeaking = speakingId == latest.clip.id,
                 onTogglePlay = { onTogglePlay(latest.clip.id, latest.clip.filePath) },
+                onToggleSpeak = {
+                    onToggleSpeak(latest.clip.id, latest.clip.translationText, latest.clip.catId)
+                },
                 onConfirmIntent = { intent -> onConfirmIntent(latest.clip.id, intent) },
                 onReassignCat = { targetCatId -> onReassignClipCat(latest.clip.id, targetCatId) },
                 onAddCatForClip = {
@@ -439,7 +446,9 @@ private fun TranslationResultCard(
     cats: List<CatProfile>,
     intents: List<String>,
     isPlaying: Boolean,
+    isSpeaking: Boolean,
     onTogglePlay: () -> Unit,
+    onToggleSpeak: () -> Unit,
     onConfirmIntent: (String) -> Unit,
     onReassignCat: (String) -> Unit,
     onAddCatForClip: () -> Unit,
@@ -494,11 +503,24 @@ private fun TranslationResultCard(
                     )
                 }
 
-                IconButton(onClick = onTogglePlay) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Stop playback" else "Play clip",
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onToggleSpeak) {
+                        Icon(
+                            imageVector = if (isSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = if (isSpeaking) "Stop speaking" else "Speak translation",
+                            tint = if (isSpeaking) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                    }
+                    IconButton(onClick = onTogglePlay) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                            contentDescription = if (isPlaying) "Stop meow playback" else "Play original meow",
+                        )
+                    }
                 }
             }
 

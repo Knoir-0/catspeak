@@ -28,6 +28,7 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
     val amplitude by viewModel.amplitude.collectAsState()
     val elapsedMs by viewModel.elapsedMs.collectAsState()
     val playingClipId by viewModel.playingClipId.collectAsState()
+    val speakingId by viewModel.speakingId.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
@@ -67,6 +68,7 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                     amplitude = amplitude,
                     elapsedMs = elapsedMs,
                     playingClipId = playingClipId,
+                    speakingId = speakingId,
                     onAddCat = { name, personality, assignClipId ->
                         viewModel.addCat(name, personality, assignClipId)
                     },
@@ -79,6 +81,7 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                         viewModel.reassignClipToCat(clipId, catId, switchToTargetCat = true)
                     },
                     onTogglePlay = viewModel::togglePlay,
+                    onToggleSpeak = viewModel::toggleSpeakTranslation,
                 )
                 1 -> LibraryScreen(
                     uiState = uiState,
@@ -95,11 +98,16 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                 )
                 2 -> ProfileScreen(
                     uiState = uiState,
+                    isPreviewingVoice = speakingId == CatSpeakViewModel.VOICE_PREVIEW_UTTERANCE_ID,
                     onSelectCat = viewModel::selectCat,
                     onAddCat = { name, personality -> viewModel.addCat(name, personality) },
                     onDeleteCat = viewModel::deleteCat,
                     onUpdateCatName = viewModel::updateCatName,
                     onUpdatePersonality = viewModel::updatePersonality,
+                    onUpdateVoicePreset = viewModel::updateVoicePreset,
+                    onUpdateVoicePitch = viewModel::updateVoicePitch,
+                    onPreviewVoice = viewModel::previewActiveCatVoice,
+                    onToggleAutoSpeak = viewModel::setAutoSpeakEnabled,
                     onAddCustomIntent = viewModel::addCustomIntent,
                     onRemoveCustomIntent = viewModel::removeCustomIntent,
                     onToggleLlm = viewModel::setLlmEnabled,

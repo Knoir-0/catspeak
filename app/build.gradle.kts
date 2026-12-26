@@ -86,3 +86,21 @@ dependencies {
   // On-device LiteRT-LM (opt-in hybrid phrasing)
   implementation(libs.litertlm.android)
 }
+
+tasks.register<Exec>("runDebug") {
+  group = "install"
+  description = "Installs and launches the Debug build on a connected device or emulator."
+  dependsOn("installDebug")
+  val adb = androidComponents.sdkComponents.adb
+  val applicationId = android.defaultConfig.applicationId
+  doFirst {
+    commandLine(
+      adb.get().asFile.absolutePath,
+      "shell",
+      "am",
+      "start",
+      "-n",
+      "$applicationId/.MainActivity",
+    )
+  }
+}

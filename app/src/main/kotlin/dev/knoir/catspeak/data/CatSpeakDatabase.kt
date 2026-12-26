@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import dev.knoir.catspeak.audio.CatVoicePreset
 import dev.knoir.catspeak.ml.BaselineEngine
 import dev.knoir.catspeak.ml.CatPersonality
 import dev.knoir.catspeak.ml.PredictionSource
@@ -21,6 +22,8 @@ class CatSpeakDatabase(context: Context) :
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 personality TEXT NOT NULL,
+                voice_preset TEXT NOT NULL DEFAULT 'DIVA',
+                voice_pitch REAL NOT NULL DEFAULT 1.15,
                 created_at_ms INTEGER NOT NULL
             )
             """.trimIndent(),
@@ -72,6 +75,14 @@ class CatSpeakDatabase(context: Context) :
             )
             seedDefaultCat(db)
         }
+        if (oldVersion < 3) {
+            db.execSQL(
+                "ALTER TABLE cats ADD COLUMN voice_preset TEXT NOT NULL DEFAULT '${CatVoicePreset.DIVA.name}'",
+            )
+            db.execSQL(
+                "ALTER TABLE cats ADD COLUMN voice_pitch REAL NOT NULL DEFAULT ${CatVoicePreset.DIVA.defaultPitch}",
+            )
+        }
     }
 
     private fun seedDefaultCat(db: SQLiteDatabase) {
@@ -80,10 +91,14 @@ class CatSpeakDatabase(context: Context) :
         val legacyPersonality = runCatching { CatPersonality.valueOf(legacyPersonalityStr ?: "") }
             .getOrDefault(CatPersonality.DRAMATIC)
 
+        val legacyPreset = CatVoicePreset.defaultFor(legacyPersonality)
+
         val values = ContentValues().apply {
             put("id", CatProfile.DEFAULT_CAT_ID)
             put("name", legacyName)
             put("personality", legacyPersonality.name)
+            put("voice_preset", legacyPreset.name)
+            put("voice_pitch", legacyPreset.defaultPitch)
             put("created_at_ms", System.currentTimeMillis())
         }
         db.insertWithOnConflict("cats", null, values, SQLiteDatabase.CONFLICT_IGNORE)
@@ -104,11 +119,26 @@ class CatSpeakDatabase(context: Context) :
                 val personalityStr = c.getString(c.getColumnIndexOrThrow("personality"))
                 val personality = runCatching { CatPersonality.valueOf(personalityStr) }
                     .getOrDefault(CatPersonality.DRAMATIC)
+                val voicePresetIdx = c.getColumnIndex("voice_preset")
+                val voicePreset = if (voicePresetIdx >= 0 && !c.isNull(voicePresetIdx)) {
+                    runCatching { CatVoicePreset.valueOf(c.getString(voicePresetIdx)) }
+                        .getOrDefault(CatVoicePreset.defaultFor(personality))
+                } else {
+                    CatVoicePreset.defaultFor(personality)
+                }
+                val voicePitchIdx = c.getColumnIndex("voice_pitch")
+                val voicePitch = if (voicePitchIdx >= 0 && !c.isNull(voicePitchIdx)) {
+                    CatVoicePreset.clampPitch(c.getFloat(voicePitchIdx))
+                } else {
+                    voicePreset.defaultPitch
+                }
                 list.add(
                     CatProfile(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
                         name = c.getString(c.getColumnIndexOrThrow("name")),
                         personality = personality,
+                        voicePreset = voicePreset,
+                        voicePitch = voicePitch,
                         createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms")),
                     ),
                 )
@@ -127,6 +157,8 @@ class CatSpeakDatabase(context: Context) :
             put("id", cat.id)
             put("name", cat.name)
             put("personality", cat.personality.name)
+            put("voice_preset", cat.voicePreset.name)
+            put("voice_pitch", CatVoicePreset.clampPitch(cat.voicePitch))
             put("created_at_ms", cat.createdAtMs)
         }
         writableDatabase.insertWithOnConflict(
@@ -152,6 +184,12 @@ class CatSpeakDatabase(context: Context) :
 
     fun setActiveCatId(catId: String) {
         prefs.edit().putString("active_cat_id", catId).apply()
+    }
+
+    fun isAutoSpeakEnabled(): Boolean = prefs.getBoolean("auto_speak_enabled", true)
+
+    fun setAutoSpeakEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_speak_enabled", enabled).apply()
     }
 
     fun isLlmEnabled(): Boolean = prefs.getBoolean("llm_enabled", false)
@@ -313,7 +351,7 @@ class CatSpeakDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "catspeak.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
         private const val PREFS_NAME = "catspeak_profile"
     }
 }

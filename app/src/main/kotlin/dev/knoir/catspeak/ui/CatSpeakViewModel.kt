@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.knoir.catspeak.audio.AudioImporter
+import dev.knoir.catspeak.audio.CatSpeechEngine
+import dev.knoir.catspeak.audio.CatVoicePreset
 import dev.knoir.catspeak.audio.ClipPlayer
 import dev.knoir.catspeak.audio.DemoMeowGenerator
 import dev.knoir.catspeak.audio.WavRecorder
@@ -102,6 +104,7 @@ data class CatSpeakUiState(
     val modelMetrics: ModelMetrics = ModelMetrics(),
     val voiceIdMetrics: CatVoiceMetrics = CatVoiceMetrics(),
     val llmState: LlmUiState = LlmUiState(),
+    val autoSpeakEnabled: Boolean = true,
     val latestTranslation: LatestTranslation? = null,
     val isProcessing: Boolean = false,
     val statusBanner: String? = null,
@@ -116,6 +119,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     private val clipsDir = File(application.filesDir, "clips").apply { mkdirs() }
     private val recorder = WavRecorder()
     private val player = ClipPlayer()
+    private val speechEngine = CatSpeechEngine(application)
     private val personalClassifier = PersonalClassifier()
     private val catVoiceIdentifier = CatVoiceIdentifier()
     private val hybridPhrasingEngine = HybridPhrasingEngine(application)
@@ -125,6 +129,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     val amplitude: StateFlow<Float> = recorder.amplitude
     val elapsedMs: StateFlow<Long> = recorder.elapsedMs
     val playingClipId: StateFlow<String?> = player.playingClipId
+    val speakingId: StateFlow<String?> = speechEngine.speakingId
 
     private val _uiState = MutableStateFlow(CatSpeakUiState())
     val uiState: StateFlow<CatSpeakUiState> = _uiState.asStateFlow()
@@ -149,6 +154,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
             val llmState = buildLlmUiState()
+            val autoSpeakEnabled = db.isAutoSpeakEnabled()
             _uiState.update {
                 it.copy(
                     cats = cats,
@@ -161,6 +167,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
                     llmState = llmState,
+                    autoSpeakEnabled = autoSpeakEnabled,
                 )
             }
             if (llmState.enabled) {
@@ -273,6 +280,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         if (catId == _uiState.value.activeCat.id) return
         clearMessages()
         player.stop()
+        speechEngine.stop()
         viewModelScope.launch(Dispatchers.IO) {
             val cats = db.getAllCats()
             val target = cats.firstOrNull { it.id == catId } ?: return@launch
@@ -305,6 +313,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         val cleaned = name.trim().ifEmpty { "Cat ${_uiState.value.cats.size + 1}" }
         clearMessages()
         player.stop()
+        speechEngine.stop()
         viewModelScope.launch(Dispatchers.IO) {
             val newCat = CatProfile(
                 id = UUID.randomUUID().toString(),
@@ -393,6 +402,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.cats.size <= 1) return
         clearMessages()
         player.stop()
+        speechEngine.stop()
         viewModelScope.launch(Dispatchers.IO) {
             val removedName = _uiState.value.cats.firstOrNull { it.id == catId }?.name ?: "Cat"
             val deletedFiles = db.deleteCat(catId)
@@ -433,6 +443,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     fun startRecording() {
         clearMessages()
         player.stop()
+        speechEngine.stop()
         val id = UUID.randomUUID().toString()
         val outFile = File(clipsDir, "meow_$id.wav")
         val res = recorder.start(outFile, viewModelScope)
@@ -458,6 +469,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     fun importAudioUri(uri: Uri) {
         clearMessages()
         player.stop()
+        speechEngine.stop()
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true, errorMessage = null) }
             val id = UUID.randomUUID().toString()
@@ -481,6 +493,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     fun testDemoPreset(preset: DemoMeowGenerator.DemoPreset) {
         clearMessages()
         player.stop()
+        speechEngine.stop()
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true, errorMessage = null) }
             val id = UUID.randomUUID().toString()
@@ -643,6 +656,16 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     voiceIdMetrics = res.voiceMetrics,
                     latestTranslation = res.latest,
                     isProcessing = false,
+                )
+            }
+            if (_uiState.value.autoSpeakEnabled) {
+                val voiceCat = res.cats.firstOrNull { it.id == res.latest.clip.catId }
+                    ?: res.nextActiveCat
+                speechEngine.speak(
+                    utteranceId = res.latest.clip.id,
+                    text = res.latest.clip.translationText,
+                    preset = voiceCat.voicePreset,
+                    pitch = voiceCat.voicePitch,
                 )
             }
         }.onFailure { err ->
@@ -842,6 +865,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val activeCat = _uiState.value.activeCat
             val clip = db.getAllClips().firstOrNull { it.id == clipId }
             if (playingClipId.value == clipId) player.stop()
+            if (speakingId.value == clipId) speechEngine.stop()
             db.deleteClip(clipId)
             clip?.let { File(it.filePath).delete() }
             val allClips = db.getAllClips()
@@ -891,7 +915,78 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun togglePlay(clipId: String, filePath: String) {
+        speechEngine.stop()
         player.togglePlay(clipId, filePath)
+    }
+
+    fun toggleSpeakTranslation(clipId: String, text: String, catId: String?) {
+        player.stop()
+        val state = _uiState.value
+        val cat = catId?.let { id -> state.cats.firstOrNull { it.id == id } } ?: state.activeCat
+        speechEngine.toggleSpeak(
+            utteranceId = clipId,
+            text = text,
+            preset = cat.voicePreset,
+            pitch = cat.voicePitch,
+        )
+    }
+
+    fun previewActiveCatVoice() {
+        player.stop()
+        val cat = _uiState.value.activeCat
+        speechEngine.toggleSpeak(
+            utteranceId = VOICE_PREVIEW_UTTERANCE_ID,
+            text = cat.voicePreset.sampleLine,
+            preset = cat.voicePreset,
+            pitch = cat.voicePitch,
+        )
+    }
+
+    fun updateVoicePreset(preset: CatVoicePreset) {
+        player.stop()
+        val updated = _uiState.value.activeCat.copy(
+            voicePreset = preset,
+            voicePitch = preset.defaultPitch,
+        )
+        _uiState.update { state ->
+            state.copy(
+                activeCat = updated,
+                cats = state.cats.map { if (it.id == updated.id) updated else it },
+            )
+        }
+        speechEngine.speak(
+            utteranceId = VOICE_PREVIEW_UTTERANCE_ID,
+            text = preset.sampleLine,
+            preset = preset,
+            pitch = preset.defaultPitch,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            db.upsertCat(updated)
+        }
+    }
+
+    fun updateVoicePitch(pitch: Float) {
+        val clamped = CatVoicePreset.clampPitch(pitch)
+        val updated = _uiState.value.activeCat.copy(voicePitch = clamped)
+        _uiState.update { state ->
+            state.copy(
+                activeCat = updated,
+                cats = state.cats.map { if (it.id == updated.id) updated else it },
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.upsertCat(updated)
+        }
+    }
+
+    fun setAutoSpeakEnabled(enabled: Boolean) {
+        if (!enabled) {
+            speechEngine.stop()
+        }
+        _uiState.update { it.copy(autoSpeakEnabled = enabled) }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setAutoSpeakEnabled(enabled)
+        }
     }
 
     fun updateCatName(name: String) {
@@ -1074,5 +1169,10 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         hybridPhrasingEngine.close()
         recorder.release()
         player.stop()
+        speechEngine.shutdown()
+    }
+
+    companion object {
+        const val VOICE_PREVIEW_UTTERANCE_ID = "voice_preview"
     }
 }

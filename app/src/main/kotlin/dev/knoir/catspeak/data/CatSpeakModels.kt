@@ -1,5 +1,6 @@
 package dev.knoir.catspeak.data
 
+import dev.knoir.catspeak.audio.CatVoicePreset
 import dev.knoir.catspeak.ml.CatPersonality
 import dev.knoir.catspeak.ml.PredictionSource
 
@@ -33,6 +34,8 @@ data class CatProfile(
     val id: String = DEFAULT_CAT_ID,
     val name: String = "Whiskers",
     val personality: CatPersonality = CatPersonality.DRAMATIC,
+    val voicePreset: CatVoicePreset = CatVoicePreset.defaultFor(personality),
+    val voicePitch: Float = voicePreset.defaultPitch,
     val createdAtMs: Long = 0L,
 ) {
     companion object {

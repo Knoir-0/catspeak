@@ -13,6 +13,10 @@ run = "./gradlew testDebugUnitTest"
 description = "Install the debug APK on a connected device or emulator"
 run = "./gradlew installDebug"
 
+[tasks.run]
+description = "Install and launch the debug APK on a connected device or emulator"
+run = "./gradlew runDebug"
+
 [tasks.lint]
 description = "Run Android Lint checks"
 run = "./gradlew lintDebug"
