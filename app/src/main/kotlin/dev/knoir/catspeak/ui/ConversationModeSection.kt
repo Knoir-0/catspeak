@@ -3,7 +3,6 @@ package dev.knoir.catspeak.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Pause
@@ -65,66 +65,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@Composable
-fun TranslateModeToggle(
-    selectedMode: TranslateMode,
-    onSelectMode: (TranslateMode) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(24.dp),
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier.padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            ModePill(
-                label = "Single Meow",
-                selected = selectedMode == TranslateMode.SINGLE,
-                onClick = { onSelectMode(TranslateMode.SINGLE) },
-                modifier = Modifier.weight(1f),
-            )
-            ModePill(
-                label = "Conversation",
-                selected = selectedMode == TranslateMode.CONVERSATION,
-                onClick = { onSelectMode(TranslateMode.CONVERSATION) },
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ModePill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(20.dp),
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) {
-                MaterialTheme.colorScheme.onPrimary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(vertical = 8.dp, horizontal = 12.dp),
-        )
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConversationModeSection(
@@ -140,6 +80,7 @@ fun ConversationModeSection(
     onCycleSensitivity: () -> Unit,
     onClearFeed: () -> Unit,
     onToggleAutoSpeak: () -> Unit,
+    onImportAudio: () -> Unit,
     onTestDemo: (DemoMeowGenerator.DemoPreset) -> Unit,
     onConfirmIntent: (String, String) -> Unit,
     onReassignClipCat: (String, String) -> Unit,
@@ -211,7 +152,8 @@ fun ConversationModeSection(
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             val title = when {
-                                !isListening -> "Conversation mode paused"
+                                !isListening && conv.turns.isEmpty() -> "Ready to listen"
+                                !isListening -> "Listening paused"
                                 conv.isTranslatingClip -> "Translating meow…"
                                 isCapturingMeow -> "Meow detected — clipping…"
                                 isMicGated -> "Speaking · Mic paused"
@@ -303,7 +245,7 @@ fun ConversationModeSection(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Compact controls row: Sensitivity, Auto-speak, Demo, Clear
+                // Compact controls row: Sensitivity, Auto-speak, Import, Demo, Clear
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -324,6 +266,18 @@ fun ConversationModeSection(
                                 } else {
                                     Icons.AutoMirrored.Filled.VolumeOff
                                 },
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                    )
+                    AssistChip(
+                        onClick = onImportAudio,
+                        enabled = !conv.isTranslatingClip,
+                        label = { Text("Import") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.FileUpload,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                             )

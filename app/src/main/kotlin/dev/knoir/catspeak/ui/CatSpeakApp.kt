@@ -24,9 +24,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 @Composable
 fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
     val uiState by viewModel.uiState.collectAsState()
-    val isRecording by viewModel.isRecording.collectAsState()
-    val amplitude by viewModel.amplitude.collectAsState()
-    val elapsedMs by viewModel.elapsedMs.collectAsState()
     val isConversationListening by viewModel.isConversationListening.collectAsState()
     val isCapturingMeow by viewModel.isCapturingMeow.collectAsState()
     val isMicGated by viewModel.isMicGated.collectAsState()
@@ -68,29 +65,19 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
             when (selectedTab) {
                 0 -> TranslateScreen(
                     uiState = uiState,
-                    isRecording = isRecording,
-                    amplitude = amplitude,
-                    elapsedMs = elapsedMs,
                     isConversationListening = isConversationListening,
                     isCapturingMeow = isCapturingMeow,
                     isMicGated = isMicGated,
                     conversationWaveform = conversationWaveform,
                     playingClipId = playingClipId,
                     speakingId = speakingId,
-                    onSelectTranslateMode = viewModel::setTranslateMode,
                     onStartConversation = viewModel::startConversationListening,
                     onStopConversation = viewModel::stopConversationListening,
                     onCycleSensitivity = viewModel::cycleConversationSensitivity,
                     onClearConversation = viewModel::clearConversationFeed,
                     onTestConversationDemo = viewModel::testConversationDemoPreset,
                     onToggleAutoSpeak = { viewModel.setAutoSpeakEnabled(!uiState.autoSpeakEnabled) },
-                    onAddCat = { name, personality, assignClipId ->
-                        viewModel.addCat(name, personality, assignClipId)
-                    },
-                    onStartRecording = viewModel::startRecording,
-                    onStopRecording = viewModel::stopRecordingAndTranslate,
                     onImportAudio = viewModel::importAudioUri,
-                    onTestDemo = viewModel::testDemoPreset,
                     onConfirmIntent = viewModel::confirmClipIntent,
                     onReassignClipCat = { clipId, catId ->
                         viewModel.reassignClipToCat(clipId, catId, switchToTargetCat = true)
