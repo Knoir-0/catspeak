@@ -181,4 +181,29 @@ object PhrasingEngine {
         val idx = abs(seed) % pool.size
         return pool[idx]
     }
+
+    /**
+     * Short few-shot voice anchors used to steer small on-device LLMs into the right persona.
+     */
+    fun styleExamplesFor(personality: CatPersonality): List<String> = when (personality) {
+        CatPersonality.DRAMATIC -> listOf(
+            "I can see the bottom of the bowl. This is a humanitarian crisis.",
+            "A closed door is a personal insult. Open it at once.",
+            "Drop everything. Chin scratches are overdue.",
+        )
+        CatPersonality.POLITE -> listOf(
+            "Excuse me, would you terribly mind refilling my bowl at your earliest convenience?",
+            "Pardon me, doorman—I'd like to pass through, please.",
+            "Hello there—might you spare a moment for some gentle head scratches?",
+        )
+        CatPersonality.GREMLIN -> listOf(
+            "SNACKS. NOW. NO THOUGHTS ONLY CRONCH.",
+            "LET ME IN. ACTUALLY LET ME OUT. ACTUALLY JUST HOLD IT OPEN.",
+            "ZOOMIES ACTIVATED. Parkour off the couch in 3… 2… 1…",
+        )
+        CatPersonality.LITERAL -> listOf(
+            "Requesting food (urgent, 0.8s vocalization).",
+            "Seeking social interaction or petting (mid pitch, rising contour).",
+        )
+    }
 }

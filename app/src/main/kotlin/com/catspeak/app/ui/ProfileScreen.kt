@@ -18,8 +18,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pets
 import androidx.compose.material3.AlertDialog
@@ -27,14 +30,18 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.catspeak.app.data.CatProfile
 import com.catspeak.app.ml.BaselineEngine
 import com.catspeak.app.ml.CatPersonality
+import com.catspeak.app.ml.LlmModelSpec
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -61,6 +69,11 @@ fun ProfileScreen(
     onUpdatePersonality: (CatPersonality) -> Unit,
     onAddCustomIntent: (String) -> Unit,
     onRemoveCustomIntent: (String) -> Unit,
+    onToggleLlm: (Boolean) -> Unit,
+    onSelectLlmModel: (String) -> Unit,
+    onDownloadLlmModel: (String) -> Unit,
+    onCancelLlmDownload: () -> Unit,
+    onDeleteLlmModel: (String) -> Unit,
 ) {
     var nameInput by remember(uiState.activeCat.id, uiState.activeCat.name) {
         mutableStateOf(uiState.activeCat.name)
@@ -320,7 +333,17 @@ fun ProfileScreen(
             }
         }
 
-        // Offline Guarantee
+        // On-Device AI Phrasing (Opt-in LiteRT-LM)
+        OnDeviceLlmCard(
+            llmState = uiState.llmState,
+            onToggleLlm = onToggleLlm,
+            onSelectModel = onSelectLlmModel,
+            onDownloadModel = onDownloadLlmModel,
+            onCancelDownload = onCancelLlmDownload,
+            onDeleteModel = onDeleteLlmModel,
+        )
+
+        // Privacy & Local Processing Guarantee
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
@@ -338,9 +361,9 @@ fun ProfileScreen(
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
-                    Text("100% Local & Offline", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("100% On-Device Processing", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "CatSpeak has no internet permission. All recordings, acoustic analysis, and personal model training stay strictly on your device.",
+                        "All recordings, acoustic analysis, personal models, and optional LiteRT-LM phrasing run strictly on your device. Internet is only used if you opt in to download a model above.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -384,5 +407,291 @@ fun ProfileScreen(
                 TextButton(onClick = { catPendingDelete = null }) { Text("Cancel") }
             },
         )
+    }
+}
+
+@Composable
+private fun OnDeviceLlmCard(
+    llmState: LlmUiState,
+    onToggleLlm: (Boolean) -> Unit,
+    onSelectModel: (String) -> Unit,
+    onDownloadModel: (String) -> Unit,
+    onCancelDownload: () -> Unit,
+    onDeleteModel: (String) -> Unit,
+) {
+    val hasInstalled = llmState.installedModelIds.isNotEmpty()
+    val ramGbFormatted = "%.1f GB".format(llmState.deviceRam.totalRamGb)
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "On-Device AI Phrasing",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Optional LiteRT-LM • built-in phrasing stays as instant fallback",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = llmState.enabled,
+                    onCheckedChange = onToggleLlm,
+                    enabled = hasInstalled && llmState.downloadProgress == null,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val ramSummary = buildString {
+                append("Device RAM: ~$ramGbFormatted")
+                if (llmState.hiddenModelCount > 0) {
+                    val plural = if (llmState.hiddenModelCount == 1) "model" else "models"
+                    append(" • ${llmState.hiddenModelCount} larger $plural hidden")
+                }
+            }
+            Text(
+                text = ramSummary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (llmState.isWarmingUp) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Loading model into memory…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            llmState.statusMessage?.let { msg ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+
+            llmState.errorMessage?.let { err ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (llmState.visibleModels.isEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "This device's RAM (~$ramGbFormatted) is below the ~3 GB minimum for on-device LLMs. CatSpeak will continue using its fast built-in phrasing engine.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    llmState.visibleModels.forEach { spec ->
+                        LlmModelRow(
+                            spec = spec,
+                            isInstalled = spec.id in llmState.installedModelIds,
+                            isSelected = llmState.selectedModelId == spec.id && llmState.enabled,
+                            activeBackend = if (llmState.selectedModelId == spec.id) llmState.activeBackend else null,
+                            downloadProgress = llmState.downloadProgress?.takeIf { it.modelId == spec.id },
+                            anyDownloadInProgress = llmState.downloadProgress != null,
+                            onSelect = { onSelectModel(spec.id) },
+                            onDownload = { onDownloadModel(spec.id) },
+                            onCancelDownload = onCancelDownload,
+                            onDelete = { onDeleteModel(spec.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LlmModelRow(
+    spec: LlmModelSpec,
+    isInstalled: Boolean,
+    isSelected: Boolean,
+    activeBackend: String?,
+    downloadProgress: com.catspeak.app.ml.ModelDownloadProgress?,
+    anyDownloadInProgress: Boolean,
+    onSelect: () -> Unit,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        },
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = spec.displayName,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (spec.recommended) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = "Recommended",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "${spec.tierLabel} • ${spec.downloadSizeMb} MB download • ~${spec.estimatedRamMb} MB RAM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                when {
+                    downloadProgress != null -> {
+                        OutlinedButton(onClick = onCancelDownload) {
+                            Text("Cancel")
+                        }
+                    }
+                    isInstalled -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isSelected) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shape = RoundedCornerShape(16.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (activeBackend != null) "Active ($activeBackend)" else "Active",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = onSelect,
+                                    enabled = !anyDownloadInProgress,
+                                ) {
+                                    Text("Use")
+                                }
+                            }
+                            IconButton(
+                                onClick = onDelete,
+                                enabled = !anyDownloadInProgress,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "Delete ${spec.displayName}",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        FilledTonalButton(
+                            onClick = onDownload,
+                            enabled = !anyDownloadInProgress,
+                        ) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Get")
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = spec.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (downloadProgress != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { downloadProgress.fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Downloading ${downloadProgress.downloadedMb} / ${downloadProgress.totalMb} MB (${(downloadProgress.fraction * 100).toInt()}%)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
     }
 }

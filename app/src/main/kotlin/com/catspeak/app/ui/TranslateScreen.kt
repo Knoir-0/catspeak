@@ -484,7 +484,11 @@ private fun TranslationResultCard(
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = clip.source.displayLabel,
+                        text = if (latest.usedLlm) {
+                            "${clip.source.displayLabel} • AI"
+                        } else {
+                            clip.source.displayLabel
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

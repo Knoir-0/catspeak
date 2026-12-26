@@ -102,6 +102,11 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                     onUpdatePersonality = viewModel::updatePersonality,
                     onAddCustomIntent = viewModel::addCustomIntent,
                     onRemoveCustomIntent = viewModel::removeCustomIntent,
+                    onToggleLlm = viewModel::setLlmEnabled,
+                    onSelectLlmModel = viewModel::selectLlmModel,
+                    onDownloadLlmModel = viewModel::downloadLlmModel,
+                    onCancelLlmDownload = viewModel::cancelLlmDownload,
+                    onDeleteLlmModel = viewModel::deleteLlmModel,
                 )
             }
         }

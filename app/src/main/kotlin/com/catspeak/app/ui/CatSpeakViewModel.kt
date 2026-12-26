@@ -19,11 +19,21 @@ import com.catspeak.app.ml.CatPersonality
 import com.catspeak.app.ml.CatVoiceIdentifier
 import com.catspeak.app.ml.CatVoiceMetrics
 import com.catspeak.app.ml.CatVoiceSample
+import com.catspeak.app.ml.DeviceMemoryEstimator
+import com.catspeak.app.ml.DeviceRamInfo
+import com.catspeak.app.ml.HybridPhrasingEngine
 import com.catspeak.app.ml.LabeledSample
+import com.catspeak.app.ml.LlmModelCatalog
+import com.catspeak.app.ml.LlmModelDownloader
+import com.catspeak.app.ml.LlmModelSpec
+import com.catspeak.app.ml.ModelDownloadProgress
 import com.catspeak.app.ml.ModelMetrics
 import com.catspeak.app.ml.PersonalClassifier
-import com.catspeak.app.ml.PhrasingEngine
+import com.catspeak.app.ml.PhraseRequest
+import com.catspeak.app.ml.PhraseResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,6 +73,22 @@ data class LatestTranslation(
     val analysis: AcousticAnalysis,
     val topCandidates: List<Pair<String, Float>>,
     val catDetection: CatDetectionInfo,
+    val usedLlm: Boolean = false,
+    val llmModelName: String? = null,
+)
+
+data class LlmUiState(
+    val enabled: Boolean = false,
+    val deviceRam: DeviceRamInfo = DeviceRamInfo(totalRamMb = 4096L, availableRamMb = 1536L),
+    val visibleModels: List<LlmModelSpec> = emptyList(),
+    val hiddenModelCount: Int = 0,
+    val installedModelIds: Set<String> = emptySet(),
+    val selectedModelId: String? = null,
+    val activeBackend: String? = null,
+    val isWarmingUp: Boolean = false,
+    val downloadProgress: ModelDownloadProgress? = null,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
 )
 
 data class CatSpeakUiState(
@@ -75,6 +101,7 @@ data class CatSpeakUiState(
     val customIntents: List<String> = emptyList(),
     val modelMetrics: ModelMetrics = ModelMetrics(),
     val voiceIdMetrics: CatVoiceMetrics = CatVoiceMetrics(),
+    val llmState: LlmUiState = LlmUiState(),
     val latestTranslation: LatestTranslation? = null,
     val isProcessing: Boolean = false,
     val statusBanner: String? = null,
@@ -91,6 +118,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     private val player = ClipPlayer()
     private val personalClassifier = PersonalClassifier()
     private val catVoiceIdentifier = CatVoiceIdentifier()
+    private val hybridPhrasingEngine = HybridPhrasingEngine(application)
+    private var downloadJob: Job? = null
 
     val isRecording: StateFlow<Boolean> = recorder.isRecording
     val amplitude: StateFlow<Float> = recorder.amplitude
@@ -119,6 +148,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val custom = db.getCustomIntents()
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
+            val llmState = buildLlmUiState()
             _uiState.update {
                 it.copy(
                     cats = cats,
@@ -130,6 +160,89 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     intents = BaselineEngine.DEFAULT_INTENTS + custom,
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
+                    llmState = llmState,
+                )
+            }
+            if (llmState.enabled) {
+                val activeSpec = LlmModelCatalog.byId(llmState.selectedModelId)
+                if (activeSpec != null && activeSpec.id in llmState.installedModelIds) {
+                    warmUpModel(activeSpec)
+                }
+            }
+        }
+    }
+
+    private fun buildLlmUiState(
+        previous: LlmUiState = _uiState.value.llmState,
+        statusMessage: String? = previous.statusMessage,
+        errorMessage: String? = previous.errorMessage,
+    ): LlmUiState {
+        val app = getApplication<Application>()
+        val ram = DeviceMemoryEstimator.readDeviceRam(app)
+        val installed = LlmModelCatalog.installedModelIds(app)
+        val visible = LlmModelCatalog.visibleModels(ram, installed)
+        val hiddenCount = LlmModelCatalog.hiddenModelCount(ram, installed)
+
+        var selectedId = db.getSelectedLlmModelId()
+        if (selectedId != null && selectedId !in installed) {
+            selectedId = installed.firstOrNull()
+            db.setSelectedLlmModelId(selectedId)
+        } else if (selectedId == null && installed.isNotEmpty()) {
+            selectedId = installed.first()
+            db.setSelectedLlmModelId(selectedId)
+        }
+
+        val enabled = db.isLlmEnabled() && selectedId != null && selectedId in installed
+        if (!enabled && db.isLlmEnabled()) {
+            db.setLlmEnabled(false)
+        }
+
+        return previous.copy(
+            enabled = enabled,
+            deviceRam = ram,
+            visibleModels = visible,
+            hiddenModelCount = hiddenCount,
+            installedModelIds = installed,
+            selectedModelId = selectedId,
+            activeBackend = hybridPhrasingEngine.backendLabel,
+            statusMessage = statusMessage,
+            errorMessage = errorMessage,
+        )
+    }
+
+    private suspend fun generateHybridPhrase(request: PhraseRequest): PhraseResult {
+        val llm = _uiState.value.llmState
+        val selectedSpec = LlmModelCatalog.byId(llm.selectedModelId)
+        val result = hybridPhrasingEngine.generatePhrase(
+            request = request,
+            llmEnabled = llm.enabled,
+            selectedModel = selectedSpec,
+        )
+        val backend = hybridPhrasingEngine.backendLabel
+        if (backend != llm.activeBackend) {
+            _uiState.update { state ->
+                state.copy(llmState = state.llmState.copy(activeBackend = backend))
+            }
+        }
+        return result
+    }
+
+    private fun warmUpModel(spec: LlmModelSpec) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(llmState = it.llmState.copy(isWarmingUp = true, errorMessage = null))
+            }
+            val result = hybridPhrasingEngine.preload(spec)
+            _uiState.update { state ->
+                state.copy(
+                    llmState = state.llmState.copy(
+                        isWarmingUp = false,
+                        activeBackend = result.getOrNull() ?: hybridPhrasingEngine.backendLabel,
+                        statusMessage = result.getOrNull()?.let { backend ->
+                            "${spec.displayName} ready ($backend)"
+                        },
+                        errorMessage = result.exceptionOrNull()?.message,
+                    ),
                 )
             }
         }
@@ -213,14 +326,16 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     val source = basePred?.source ?: clip.source
                     val effectiveIntent = clip.confirmedIntent ?: predictedIntent
                     val updatedTranslation = if (analysis != null) {
-                        PhrasingEngine.translate(
-                            intent = effectiveIntent,
-                            analysis = analysis,
-                            personality = newCat.personality,
-                            catName = newCat.name,
-                            hourOfDay = hour,
-                            seed = assignClipId.hashCode(),
-                        )
+                        generateHybridPhrase(
+                            PhraseRequest(
+                                intent = effectiveIntent,
+                                analysis = analysis,
+                                personality = newCat.personality,
+                                catName = newCat.name,
+                                hourOfDay = hour,
+                                seed = assignClipId.hashCode(),
+                            ),
+                        ).text
                     } else {
                         clip.translationText
                     }
@@ -453,13 +568,15 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     BaselineEngine.predict(analysis, hour)
                 }
 
-                val phrase = PhrasingEngine.translate(
-                    intent = prediction.intent,
-                    analysis = analysis,
-                    personality = detectedCat?.personality ?: CatPersonality.DRAMATIC,
-                    catName = detectedCat?.name ?: "Your cat",
-                    hourOfDay = hour,
-                    seed = System.currentTimeMillis().toInt(),
+                val phraseResult = generateHybridPhrase(
+                    PhraseRequest(
+                        intent = prediction.intent,
+                        analysis = analysis,
+                        personality = detectedCat?.personality ?: CatPersonality.DRAMATIC,
+                        catName = detectedCat?.name ?: "Your cat",
+                        hourOfDay = hour,
+                        seed = System.currentTimeMillis().toInt(),
+                    ),
                 )
                 val clip = MeowClip(
                     id = UUID.randomUUID().toString(),
@@ -471,7 +588,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     confirmedIntent = null,
                     confidence = prediction.confidence,
                     source = prediction.source,
-                    translationText = phrase,
+                    translationText = phraseResult.text,
                     pitchLabel = analysis.pitchLabel,
                     contourLabel = analysis.contourLabel,
                     urgencyLabel = analysis.urgencyLabel,
@@ -508,6 +625,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                         analysis = analysis,
                         topCandidates = prediction.topCandidates,
                         catDetection = catDetection,
+                        usedLlm = phraseResult.usedLlm,
+                        llmModelName = phraseResult.modelName,
                     ),
                 )
             }
@@ -576,18 +695,21 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val source = newPred?.source ?: clip.source
             val effectiveIntent = clip.confirmedIntent ?: predictedIntent
 
-            val updatedTranslation = if (analysis != null) {
-                PhrasingEngine.translate(
-                    intent = effectiveIntent,
-                    analysis = analysis,
-                    personality = targetCat.personality,
-                    catName = targetCat.name,
-                    hourOfDay = hour,
-                    seed = clipId.hashCode(),
+            val updatedPhraseResult = if (analysis != null) {
+                generateHybridPhrase(
+                    PhraseRequest(
+                        intent = effectiveIntent,
+                        analysis = analysis,
+                        personality = targetCat.personality,
+                        catName = targetCat.name,
+                        hourOfDay = hour,
+                        seed = clipId.hashCode(),
+                    ),
                 )
             } else {
-                clip.translationText
+                null
             }
+            val updatedTranslation = updatedPhraseResult?.text ?: clip.translationText
 
             db.reassignClipCat(
                 clipId = clipId,
@@ -619,6 +741,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                         clip = movedClip,
                         topCandidates = newPred?.topCandidates ?: latest.topCandidates,
                         catDetection = CatDetectionInfo.ManuallySet(targetCat),
+                        usedLlm = updatedPhraseResult?.usedLlm ?: latest.usedLlm,
+                        llmModelName = updatedPhraseResult?.modelName ?: latest.llmModelName,
                     )
                 } else {
                     latest
@@ -656,23 +780,26 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val activeCat = _uiState.value.activeCat
             val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
-            val updatedTranslation = if (confirmedIntent != target.effectiveIntent) {
+            val updatedPhraseResult = if (confirmedIntent != target.effectiveIntent) {
                 val analysis = runCatching { AudioAnalyzer.analyzeFile(File(target.filePath)) }.getOrNull()
                 if (analysis != null) {
-                    PhrasingEngine.translate(
-                        intent = confirmedIntent,
-                        analysis = analysis,
-                        personality = targetCat?.personality ?: CatPersonality.DRAMATIC,
-                        catName = targetCat?.name ?: "Your cat",
-                        hourOfDay = hour,
-                        seed = clipId.hashCode(),
+                    generateHybridPhrase(
+                        PhraseRequest(
+                            intent = confirmedIntent,
+                            analysis = analysis,
+                            personality = targetCat?.personality ?: CatPersonality.DRAMATIC,
+                            catName = targetCat?.name ?: "Your cat",
+                            hourOfDay = hour,
+                            seed = clipId.hashCode(),
+                        ),
                     )
                 } else {
-                    target.translationText
+                    null
                 }
             } else {
-                target.translationText
+                null
             }
+            val updatedTranslation = updatedPhraseResult?.text ?: target.translationText
 
             db.updateConfirmedIntent(clipId, confirmedIntent, updatedTranslation)
             val allClipsAfter = db.getAllClips()
@@ -682,7 +809,11 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val updatedLatest = _uiState.value.latestTranslation?.let { latest ->
                 if (latest.clip.id == clipId) {
                     val newClip = allClipsAfter.firstOrNull { it.id == clipId } ?: latest.clip
-                    latest.copy(clip = newClip)
+                    latest.copy(
+                        clip = newClip,
+                        usedLlm = updatedPhraseResult?.usedLlm ?: latest.usedLlm,
+                        llmModelName = updatedPhraseResult?.modelName ?: latest.llmModelName,
+                    )
                 } else {
                     latest
                 }
@@ -811,12 +942,136 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setLlmEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = _uiState.value.llmState
+            val selectedSpec = LlmModelCatalog.byId(current.selectedModelId)
+                ?: current.installedModelIds.firstOrNull()?.let { LlmModelCatalog.byId(it) }
+            if (enabled && (selectedSpec == null || selectedSpec.id !in current.installedModelIds)) {
+                _uiState.update {
+                    it.copy(
+                        llmState = it.llmState.copy(
+                            enabled = false,
+                            errorMessage = "Download a model below first to enable AI phrasing.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            db.setLlmEnabled(enabled)
+            if (selectedSpec != null) {
+                db.setSelectedLlmModelId(selectedSpec.id)
+            }
+
+            if (!enabled) {
+                hybridPhrasingEngine.unload()
+                val refreshed = buildLlmUiState(
+                    statusMessage = "Using instant built-in phrasing",
+                    errorMessage = null,
+                )
+                _uiState.update { it.copy(llmState = refreshed) }
+            } else if (selectedSpec != null) {
+                val refreshed = buildLlmUiState(statusMessage = null, errorMessage = null)
+                _uiState.update { it.copy(llmState = refreshed) }
+                warmUpModel(selectedSpec)
+            }
+        }
+    }
+
+    fun selectLlmModel(modelId: String) {
+        val spec = LlmModelCatalog.byId(modelId) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!LlmModelCatalog.isInstalled(getApplication(), spec)) return@launch
+            db.setSelectedLlmModelId(spec.id)
+            db.setLlmEnabled(true)
+            val refreshed = buildLlmUiState(statusMessage = null, errorMessage = null)
+            _uiState.update { it.copy(llmState = refreshed) }
+            warmUpModel(spec)
+        }
+    }
+
+    fun downloadLlmModel(modelId: String) {
+        val spec = LlmModelCatalog.byId(modelId) ?: return
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    llmState = it.llmState.copy(
+                        downloadProgress = ModelDownloadProgress(
+                            modelId = spec.id,
+                            bytesDownloaded = 0L,
+                            totalBytes = spec.downloadSizeMb.toLong() * 1024L * 1024L,
+                        ),
+                        statusMessage = "Downloading ${spec.displayName}…",
+                        errorMessage = null,
+                    ),
+                )
+            }
+            try {
+                val result = LlmModelDownloader.downloadModel(
+                    context = getApplication(),
+                    spec = spec,
+                    onProgress = { progress ->
+                        _uiState.update { state ->
+                            state.copy(llmState = state.llmState.copy(downloadProgress = progress))
+                        }
+                    },
+                )
+                result.onSuccess {
+                    db.setSelectedLlmModelId(spec.id)
+                    db.setLlmEnabled(true)
+                    val refreshed = buildLlmUiState(
+                        statusMessage = "Downloaded ${spec.displayName}",
+                        errorMessage = null,
+                    ).copy(downloadProgress = null)
+                    _uiState.update { it.copy(llmState = refreshed) }
+                    warmUpModel(spec)
+                }.onFailure { err ->
+                    val refreshed = buildLlmUiState(
+                        statusMessage = null,
+                        errorMessage = err.message ?: "Download failed",
+                    ).copy(downloadProgress = null)
+                    _uiState.update { it.copy(llmState = refreshed) }
+                }
+            } catch (_: CancellationException) {
+                val refreshed = buildLlmUiState(
+                    statusMessage = "Download cancelled",
+                    errorMessage = null,
+                ).copy(downloadProgress = null)
+                _uiState.update { it.copy(llmState = refreshed) }
+            }
+        }
+    }
+
+    fun cancelLlmDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+    }
+
+    fun deleteLlmModel(modelId: String) {
+        val spec = LlmModelCatalog.byId(modelId) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (hybridPhrasingEngine.loadedSpecId == spec.id) {
+                hybridPhrasingEngine.unload()
+            }
+            LlmModelDownloader.deleteModel(getApplication(), spec)
+            val refreshed = buildLlmUiState(
+                statusMessage = "Removed ${spec.displayName}",
+                errorMessage = null,
+            )
+            _uiState.update { it.copy(llmState = refreshed) }
+        }
+    }
+
     fun clearMessages() {
         _uiState.update { it.copy(statusBanner = null, errorMessage = null) }
     }
 
     override fun onCleared() {
         super.onCleared()
+        downloadJob?.cancel()
+        hybridPhrasingEngine.close()
         recorder.release()
         player.stop()
     }

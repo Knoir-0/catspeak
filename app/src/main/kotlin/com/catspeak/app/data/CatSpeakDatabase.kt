@@ -154,6 +154,20 @@ class CatSpeakDatabase(context: Context) :
         prefs.edit().putString("active_cat_id", catId).apply()
     }
 
+    fun isLlmEnabled(): Boolean = prefs.getBoolean("llm_enabled", false)
+
+    fun setLlmEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("llm_enabled", enabled).apply()
+    }
+
+    fun getSelectedLlmModelId(): String? = prefs.getString("selected_llm_model_id", null)
+
+    fun setSelectedLlmModelId(modelId: String?) {
+        prefs.edit().apply {
+            if (modelId == null) remove("selected_llm_model_id") else putString("selected_llm_model_id", modelId)
+        }.apply()
+    }
+
     fun getAllClips(): List<MeowClip> {
         val list = mutableListOf<MeowClip>()
         readableDatabase.query(
