@@ -5,10 +5,10 @@ plugins {
 }
 
 android {
-  namespace = "com.catspeak.app"
+  namespace = "dev.knoir.catspeak"
   compileSdk = 36
   defaultConfig {
-    applicationId = "com.catspeak.app"
+    applicationId = "dev.knoir.catspeak"
     minSdk = 24
     targetSdk = 36
     versionCode = 1
