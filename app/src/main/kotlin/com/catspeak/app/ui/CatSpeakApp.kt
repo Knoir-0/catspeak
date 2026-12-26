@@ -67,8 +67,9 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                     amplitude = amplitude,
                     elapsedMs = elapsedMs,
                     playingClipId = playingClipId,
-                    onSelectCat = viewModel::selectCat,
-                    onAddCat = viewModel::addCat,
+                    onAddCat = { name, personality, assignClipId ->
+                        viewModel.addCat(name, personality, assignClipId)
+                    },
                     onStartRecording = viewModel::startRecording,
                     onStopRecording = viewModel::stopRecordingAndTranslate,
                     onImportAudio = viewModel::importAudioUri,
@@ -83,7 +84,7 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                     uiState = uiState,
                     playingClipId = playingClipId,
                     onSelectCat = viewModel::selectCat,
-                    onAddCat = viewModel::addCat,
+                    onAddCat = { name, personality -> viewModel.addCat(name, personality) },
                     onTogglePlay = viewModel::togglePlay,
                     onRelabelClip = viewModel::confirmClipIntent,
                     onReassignClipCat = { clipId, catId ->
@@ -95,7 +96,7 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                 2 -> ProfileScreen(
                     uiState = uiState,
                     onSelectCat = viewModel::selectCat,
-                    onAddCat = viewModel::addCat,
+                    onAddCat = { name, personality -> viewModel.addCat(name, personality) },
                     onDeleteCat = viewModel::deleteCat,
                     onUpdateCatName = viewModel::updateCatName,
                     onUpdatePersonality = viewModel::updatePersonality,

@@ -14,6 +14,7 @@ import com.catspeak.app.data.MeowClip
 import com.catspeak.app.ml.AcousticAnalysis
 import com.catspeak.app.ml.AudioAnalyzer
 import com.catspeak.app.ml.BaselineEngine
+import com.catspeak.app.ml.CatDetectionOutcome
 import com.catspeak.app.ml.CatPersonality
 import com.catspeak.app.ml.CatVoiceIdentifier
 import com.catspeak.app.ml.CatVoiceMetrics
@@ -39,17 +40,36 @@ data class CatMatchSuggestion(
     val confidence: Float,
 )
 
+sealed interface CatDetectionInfo {
+    data class SingleCat(val cat: CatProfile) : CatDetectionInfo
+    data class AutoDetected(
+        val cat: CatProfile,
+        val confidence: Float,
+        val runnerUp: CatMatchSuggestion? = null,
+    ) : CatDetectionInfo
+    data class NotEnoughData(
+        val readyCatCount: Int,
+        val requiredCatCount: Int = 2,
+        val minClipsPerCat: Int = CatVoiceIdentifier.MIN_CLIPS_PER_CAT,
+    ) : CatDetectionInfo
+    data class Uncertain(
+        val bestGuess: CatMatchSuggestion? = null,
+    ) : CatDetectionInfo
+    data class ManuallySet(val cat: CatProfile) : CatDetectionInfo
+}
+
 data class LatestTranslation(
     val clip: MeowClip,
     val analysis: AcousticAnalysis,
     val topCandidates: List<Pair<String, Float>>,
-    val suggestedCat: CatMatchSuggestion? = null,
+    val catDetection: CatDetectionInfo,
 )
 
 data class CatSpeakUiState(
     val cats: List<CatProfile> = listOf(CatProfile()),
     val activeCat: CatProfile = CatProfile(),
     val clips: List<MeowClip> = emptyList(),
+    val unassignedClips: List<MeowClip> = emptyList(),
     val clipCountsByCat: Map<String, Int> = emptyMap(),
     val intents: List<String> = BaselineEngine.DEFAULT_INTENTS,
     val customIntents: List<String> = emptyList(),
@@ -94,7 +114,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             }
             val allClips = db.getAllClips()
             val activeClips = allClips.filter { it.catId == activeCat.id }
-            val countsByCat = allClips.groupingBy { it.catId }.eachCount()
+            val unassignedClips = allClips.filter { !it.isCatAssigned }
+            val countsByCat = allClips.mapNotNull { it.catId }.groupingBy { it }.eachCount()
             val custom = db.getCustomIntents()
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
@@ -103,6 +124,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     cats = cats,
                     activeCat = activeCat,
                     clips = activeClips,
+                    unassignedClips = unassignedClips,
                     clipCountsByCat = countsByCat,
                     customIntents = custom,
                     intents = BaselineEngine.DEFAULT_INTENTS + custom,
@@ -127,8 +149,9 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
 
     private fun trainVoiceIdFromClips(allClips: List<MeowClip>): CatVoiceMetrics {
         val samples = allClips.mapNotNull { clip ->
+            val cid = clip.catId ?: return@mapNotNull null
             if (clip.featureVector.isEmpty()) return@mapNotNull null
-            CatVoiceSample(id = clip.id, catId = clip.catId, features = clip.featureVector)
+            CatVoiceSample(id = clip.id, catId = cid, features = clip.featureVector)
         }
         return catVoiceIdentifier.train(samples)
     }
@@ -143,25 +166,29 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             db.setActiveCatId(target.id)
             val allClips = db.getAllClips()
             val activeClips = allClips.filter { it.catId == target.id }
-            val countsByCat = allClips.groupingBy { it.catId }.eachCount()
+            val unassignedClips = allClips.filter { !it.isCatAssigned }
+            val countsByCat = allClips.mapNotNull { it.catId }.groupingBy { it }.eachCount()
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
-            val updatedLatest = _uiState.value.latestTranslation?.takeIf { it.clip.catId == target.id }
             _uiState.update {
                 it.copy(
                     cats = cats,
                     activeCat = target,
                     clips = activeClips,
+                    unassignedClips = unassignedClips,
                     clipCountsByCat = countsByCat,
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
-                    latestTranslation = updatedLatest,
                 )
             }
         }
     }
 
-    fun addCat(name: String, personality: CatPersonality = CatPersonality.DRAMATIC) {
+    fun addCat(
+        name: String,
+        personality: CatPersonality = CatPersonality.DRAMATIC,
+        assignClipId: String? = null,
+    ) {
         val cleaned = name.trim().ifEmpty { "Cat ${_uiState.value.cats.size + 1}" }
         clearMessages()
         player.stop()
@@ -174,22 +201,74 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             )
             db.upsertCat(newCat)
             db.setActiveCatId(newCat.id)
+
+            if (assignClipId != null) {
+                val clip = db.getAllClips().firstOrNull { it.id == assignClipId }
+                if (clip != null) {
+                    val analysis = runCatching { AudioAnalyzer.analyzeFile(File(clip.filePath)) }.getOrNull()
+                    val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                    val basePred = analysis?.let { BaselineEngine.predict(it, hour) }
+                    val predictedIntent = basePred?.intent ?: clip.predictedIntent
+                    val confidence = basePred?.confidence ?: clip.confidence
+                    val source = basePred?.source ?: clip.source
+                    val effectiveIntent = clip.confirmedIntent ?: predictedIntent
+                    val updatedTranslation = if (analysis != null) {
+                        PhrasingEngine.translate(
+                            intent = effectiveIntent,
+                            analysis = analysis,
+                            personality = newCat.personality,
+                            catName = newCat.name,
+                            hourOfDay = hour,
+                            seed = assignClipId.hashCode(),
+                        )
+                    } else {
+                        clip.translationText
+                    }
+                    db.reassignClipCat(
+                        clipId = assignClipId,
+                        newCatId = newCat.id,
+                        predictedIntent = predictedIntent,
+                        confidence = confidence,
+                        source = source,
+                        translationText = updatedTranslation,
+                    )
+                }
+            }
+
             val cats = db.getAllCats()
             val allClips = db.getAllClips()
             val activeClips = allClips.filter { it.catId == newCat.id }
-            val countsByCat = allClips.groupingBy { it.catId }.eachCount()
+            val unassignedClips = allClips.filter { !it.isCatAssigned }
+            val countsByCat = allClips.mapNotNull { it.catId }.groupingBy { it }.eachCount()
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
+            val updatedLatest = _uiState.value.latestTranslation?.let { latest ->
+                if (assignClipId != null && latest.clip.id == assignClipId) {
+                    val movedClip = allClips.firstOrNull { it.id == assignClipId } ?: latest.clip
+                    latest.copy(
+                        clip = movedClip,
+                        catDetection = CatDetectionInfo.ManuallySet(newCat),
+                    )
+                } else {
+                    latest
+                }
+            }
+            val banner = if (assignClipId != null) {
+                "Added ${newCat.name} and assigned this meow"
+            } else {
+                "Added ${newCat.name} — ready to learn their dialect!"
+            }
             _uiState.update {
                 it.copy(
                     cats = cats,
                     activeCat = newCat,
                     clips = activeClips,
+                    unassignedClips = unassignedClips,
                     clipCountsByCat = countsByCat,
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
-                    latestTranslation = null,
-                    statusBanner = "Added ${newCat.name} — ready to learn their dialect!",
+                    latestTranslation = updatedLatest,
+                    statusBanner = banner,
                 )
             }
         }
@@ -214,7 +293,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
 
             val allClips = db.getAllClips()
             val activeClips = allClips.filter { it.catId == nextActive.id }
-            val countsByCat = allClips.groupingBy { it.catId }.eachCount()
+            val unassignedClips = allClips.filter { !it.isCatAssigned }
+            val countsByCat = allClips.mapNotNull { it.catId }.groupingBy { it }.eachCount()
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
             val updatedLatest = _uiState.value.latestTranslation?.takeIf { it.clip.catId != catId }
@@ -224,6 +304,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     cats = cats,
                     activeCat = nextActive,
                     clips = activeClips,
+                    unassignedClips = unassignedClips,
                     clipCountsByCat = countsByCat,
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
@@ -296,40 +377,93 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private data class ProcessedTranslationResult(
+        val cats: List<CatProfile>,
+        val nextActiveCat: CatProfile,
+        val activeClips: List<MeowClip>,
+        val unassignedClips: List<MeowClip>,
+        val countsByCat: Map<String, Int>,
+        val modelMetrics: ModelMetrics,
+        val voiceMetrics: CatVoiceMetrics,
+        val latest: LatestTranslation,
+    )
+
     private suspend fun processAudioFile(wavFile: File) {
         val result = withContext(Dispatchers.IO) {
             runCatching {
                 val analysis = AudioAnalyzer.analyzeFile(wavFile)
                 val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-                val state = _uiState.value
-                val activeCat = state.activeCat
+                val cats = db.getAllCats()
+                val allClipsBefore = db.getAllClips()
+                val currentActiveCat = cats.firstOrNull { it.id == _uiState.value.activeCat.id } ?: cats.first()
 
-                // Check voice-ID before adding this clip so it doesn't bias against itself
-                val voiceSuggestion = catVoiceIdentifier
-                    .suggestAlternateCat(analysis.featureVector, activeCat.id)
-                    ?.let { pred ->
-                        state.cats.firstOrNull { it.id == pred.catId }?.let { matchedCat ->
-                            CatMatchSuggestion(
-                                catId = matchedCat.id,
-                                catName = matchedCat.name,
-                                confidence = pred.confidence,
+                // Auto-detect which cat vocalized before inserting this clip
+                var detectedCat: CatProfile? = null
+                val catDetection: CatDetectionInfo = if (cats.size == 1) {
+                    detectedCat = cats.first()
+                    CatDetectionInfo.SingleCat(cats.first())
+                } else {
+                    when (val outcome = catVoiceIdentifier.detectCat(analysis.featureVector)) {
+                        is CatDetectionOutcome.Detected -> {
+                            val matched = cats.firstOrNull { it.id == outcome.prediction.catId }
+                            if (matched != null) {
+                                detectedCat = matched
+                                val runnerUp = outcome.prediction.topCandidates
+                                    .drop(1)
+                                    .firstOrNull()
+                                    ?.let { (runnerId, runnerConf) ->
+                                        cats.firstOrNull { it.id == runnerId }?.let { runnerCat ->
+                                            CatMatchSuggestion(runnerCat.id, runnerCat.name, runnerConf)
+                                        }
+                                    }
+                                CatDetectionInfo.AutoDetected(
+                                    cat = matched,
+                                    confidence = outcome.prediction.confidence,
+                                    runnerUp = runnerUp,
+                                )
+                            } else {
+                                CatDetectionInfo.Uncertain(bestGuess = null)
+                            }
+                        }
+
+                        is CatDetectionOutcome.Uncertain -> {
+                            val bestGuess = outcome.bestGuess?.let { pred ->
+                                cats.firstOrNull { it.id == pred.catId }?.let { matched ->
+                                    CatMatchSuggestion(matched.id, matched.name, pred.confidence)
+                                }
+                            }
+                            CatDetectionInfo.Uncertain(bestGuess = bestGuess)
+                        }
+
+                        CatDetectionOutcome.NotEnoughData -> {
+                            CatDetectionInfo.NotEnoughData(
+                                readyCatCount = catVoiceIdentifier.metrics.trainedCatCount,
                             )
                         }
                     }
+                }
 
-                val prediction = personalClassifier.predict(analysis.featureVector)
-                    ?: BaselineEngine.predict(analysis, hour)
+                val prediction = if (detectedCat != null) {
+                    val catClips = allClipsBefore.filter { it.catId == detectedCat.id }
+                    val catClassifier = PersonalClassifier()
+                    trainClassifierFromClips(catClips, catClassifier)
+                    catClassifier.predict(analysis.featureVector)
+                        ?: BaselineEngine.predict(analysis, hour)
+                } else {
+                    BaselineEngine.predict(analysis, hour)
+                }
+
                 val phrase = PhrasingEngine.translate(
                     intent = prediction.intent,
                     analysis = analysis,
-                    personality = activeCat.personality,
-                    catName = activeCat.name,
+                    personality = detectedCat?.personality ?: CatPersonality.DRAMATIC,
+                    catName = detectedCat?.name ?: "Your cat",
                     hourOfDay = hour,
                     seed = System.currentTimeMillis().toInt(),
                 )
                 val clip = MeowClip(
                     id = UUID.randomUUID().toString(),
-                    catId = activeCat.id,
+                    catId = detectedCat?.id,
                     filePath = wavFile.absolutePath,
                     createdAtMs = System.currentTimeMillis(),
                     durationSec = analysis.durationSec,
@@ -344,30 +478,51 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     featureVector = analysis.featureVector,
                 )
                 db.upsertClip(clip)
-                val allClips = db.getAllClips()
-                val activeClips = allClips.filter { it.catId == activeCat.id }
-                val countsByCat = allClips.groupingBy { it.catId }.eachCount()
-                val voiceMetrics = trainVoiceIdFromClips(allClips)
-                Triple(
-                    activeClips,
-                    countsByCat to voiceMetrics,
-                    LatestTranslation(
+
+                val nextActiveCat = if (detectedCat != null) {
+                    if (detectedCat.id != currentActiveCat.id) {
+                        db.setActiveCatId(detectedCat.id)
+                    }
+                    detectedCat
+                } else {
+                    currentActiveCat
+                }
+
+                val allClipsAfter = db.getAllClips()
+                val activeClips = allClipsAfter.filter { it.catId == nextActiveCat.id }
+                val unassignedClips = allClipsAfter.filter { !it.isCatAssigned }
+                val countsByCat = allClipsAfter.mapNotNull { it.catId }.groupingBy { it }.eachCount()
+                val modelMetrics = trainClassifierFromClips(activeClips)
+                val voiceMetrics = trainVoiceIdFromClips(allClipsAfter)
+
+                ProcessedTranslationResult(
+                    cats = cats,
+                    nextActiveCat = nextActiveCat,
+                    activeClips = activeClips,
+                    unassignedClips = unassignedClips,
+                    countsByCat = countsByCat,
+                    modelMetrics = modelMetrics,
+                    voiceMetrics = voiceMetrics,
+                    latest = LatestTranslation(
                         clip = clip,
                         analysis = analysis,
                         topCandidates = prediction.topCandidates,
-                        suggestedCat = voiceSuggestion,
+                        catDetection = catDetection,
                     ),
                 )
             }
         }
-        result.onSuccess { (activeClips, countsAndVoice, latest) ->
-            val (countsByCat, voiceMetrics) = countsAndVoice
+        result.onSuccess { res ->
             _uiState.update {
                 it.copy(
-                    clips = activeClips,
-                    clipCountsByCat = countsByCat,
-                    voiceIdMetrics = voiceMetrics,
-                    latestTranslation = latest,
+                    cats = res.cats,
+                    activeCat = res.nextActiveCat,
+                    clips = res.activeClips,
+                    unassignedClips = res.unassignedClips,
+                    clipCountsByCat = res.countsByCat,
+                    modelMetrics = res.modelMetrics,
+                    voiceIdMetrics = res.voiceMetrics,
+                    latestTranslation = res.latest,
                     isProcessing = false,
                 )
             }
@@ -390,10 +545,22 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val allClipsBefore = db.getAllClips()
             val clip = allClipsBefore.firstOrNull { it.id == clipId } ?: return@launch
-            if (clip.catId == targetCatId) return@launch
-
             val cats = db.getAllCats()
             val targetCat = cats.firstOrNull { it.id == targetCatId } ?: return@launch
+            val wasUnassigned = !clip.isCatAssigned
+
+            if (clip.catId == targetCatId) {
+                // If the user explicitly taps the auto-detected cat, confirm it as manually set
+                val updatedLatest = _uiState.value.latestTranslation?.let { latest ->
+                    if (latest.clip.id == clipId && latest.catDetection is CatDetectionInfo.AutoDetected) {
+                        latest.copy(catDetection = CatDetectionInfo.ManuallySet(targetCat))
+                    } else {
+                        latest
+                    }
+                }
+                _uiState.update { it.copy(latestTranslation = updatedLatest) }
+                return@launch
+            }
 
             val targetExistingClips = allClipsBefore.filter { it.catId == targetCatId && it.id != clipId }
             val tempClassifier = PersonalClassifier()
@@ -440,27 +607,28 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
 
             val allClipsAfter = db.getAllClips()
             val activeClips = allClipsAfter.filter { it.catId == nextActiveCat.id }
-            val countsByCat = allClipsAfter.groupingBy { it.catId }.eachCount()
+            val unassignedClips = allClipsAfter.filter { !it.isCatAssigned }
+            val countsByCat = allClipsAfter.mapNotNull { it.catId }.groupingBy { it }.eachCount()
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClipsAfter)
 
             val updatedLatest = _uiState.value.latestTranslation?.let { latest ->
                 if (latest.clip.id == clipId) {
-                    if (switchToTargetCat) {
-                        val movedClip = activeClips.firstOrNull { it.id == clipId } ?: latest.clip
-                        latest.copy(
-                            clip = movedClip,
-                            topCandidates = newPred?.topCandidates ?: latest.topCandidates,
-                            suggestedCat = null,
-                        )
-                    } else {
-                        null
-                    }
-                } else if (latest.clip.catId == nextActiveCat.id) {
-                    latest
+                    val movedClip = allClipsAfter.firstOrNull { it.id == clipId } ?: latest.clip
+                    latest.copy(
+                        clip = movedClip,
+                        topCandidates = newPred?.topCandidates ?: latest.topCandidates,
+                        catDetection = CatDetectionInfo.ManuallySet(targetCat),
+                    )
                 } else {
-                    null
+                    latest
                 }
+            }
+
+            val banner = if (wasUnassigned) {
+                "Assigned meow to ${targetCat.name}"
+            } else {
+                "Updated cat to ${targetCat.name}"
             }
 
             _uiState.update {
@@ -468,11 +636,12 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     cats = cats,
                     activeCat = nextActiveCat,
                     clips = activeClips,
+                    unassignedClips = unassignedClips,
                     clipCountsByCat = countsByCat,
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
                     latestTranslation = updatedLatest,
-                    statusBanner = "Moved clip to ${targetCat.name}",
+                    statusBanner = banner,
                 )
             }
         }
@@ -480,8 +649,10 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
 
     fun confirmClipIntent(clipId: String, confirmedIntent: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val currentClips = _uiState.value.clips
-            val target = currentClips.firstOrNull { it.id == clipId } ?: return@launch
+            val allClipsBefore = db.getAllClips()
+            val target = allClipsBefore.firstOrNull { it.id == clipId } ?: return@launch
+            val cats = db.getAllCats()
+            val targetCat = target.catId?.let { cid -> cats.firstOrNull { it.id == cid } }
             val activeCat = _uiState.value.activeCat
             val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
@@ -491,8 +662,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     PhrasingEngine.translate(
                         intent = confirmedIntent,
                         analysis = analysis,
-                        personality = activeCat.personality,
-                        catName = activeCat.name,
+                        personality = targetCat?.personality ?: CatPersonality.DRAMATIC,
+                        catName = targetCat?.name ?: "Your cat",
                         hourOfDay = hour,
                         seed = clipId.hashCode(),
                     )
@@ -504,24 +675,29 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             }
 
             db.updateConfirmedIntent(clipId, confirmedIntent, updatedTranslation)
-            val refreshed = db.getClipsForCat(activeCat.id)
-            val metrics = trainClassifierFromClips(refreshed)
+            val allClipsAfter = db.getAllClips()
+            val activeClips = allClipsAfter.filter { it.catId == activeCat.id }
+            val unassignedClips = allClipsAfter.filter { !it.isCatAssigned }
+            val metrics = trainClassifierFromClips(activeClips)
             val updatedLatest = _uiState.value.latestTranslation?.let { latest ->
                 if (latest.clip.id == clipId) {
-                    val newClip = refreshed.firstOrNull { it.id == clipId } ?: latest.clip
+                    val newClip = allClipsAfter.firstOrNull { it.id == clipId } ?: latest.clip
                     latest.copy(clip = newClip)
                 } else {
                     latest
                 }
             }
-            val banner = if (metrics.isActive) {
-                "Saved for ${activeCat.name} as '$confirmedIntent' — Model updated (${metrics.trainedClipCount} clips)"
-            } else {
-                "Saved for ${activeCat.name} as '$confirmedIntent' — Label at least 2 intents to activate personal model"
+            val banner = when {
+                targetCat == null -> "Labeled as '$confirmedIntent' — pick which cat meowed to train their model"
+                metrics.isActive && targetCat.id == activeCat.id ->
+                    "Saved for ${targetCat.name} as '$confirmedIntent' — Model updated (${metrics.trainedClipCount} clips)"
+                else ->
+                    "Saved for ${targetCat.name} as '$confirmedIntent' — Label at least 2 intents to activate personal model"
             }
             _uiState.update {
                 it.copy(
-                    clips = refreshed,
+                    clips = activeClips,
+                    unassignedClips = unassignedClips,
                     modelMetrics = metrics,
                     latestTranslation = updatedLatest,
                     statusBanner = banner,
@@ -533,13 +709,14 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     fun deleteClip(clipId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val activeCat = _uiState.value.activeCat
-            val clip = _uiState.value.clips.firstOrNull { it.id == clipId }
+            val clip = db.getAllClips().firstOrNull { it.id == clipId }
             if (playingClipId.value == clipId) player.stop()
             db.deleteClip(clipId)
             clip?.let { File(it.filePath).delete() }
             val allClips = db.getAllClips()
             val refreshed = allClips.filter { it.catId == activeCat.id }
-            val countsByCat = allClips.groupingBy { it.catId }.eachCount()
+            val unassignedClips = allClips.filter { !it.isCatAssigned }
+            val countsByCat = allClips.mapNotNull { it.catId }.groupingBy { it }.eachCount()
             val metrics = trainClassifierFromClips(refreshed)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
             val updatedLatest = if (_uiState.value.latestTranslation?.clip?.id == clipId) {
@@ -550,6 +727,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     clips = refreshed,
+                    unassignedClips = unassignedClips,
                     clipCountsByCat = countsByCat,
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,

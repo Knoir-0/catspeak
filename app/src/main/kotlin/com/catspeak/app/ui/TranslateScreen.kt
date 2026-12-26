@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FileUpload
@@ -33,7 +34,6 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pets
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,8 +76,7 @@ fun TranslateScreen(
     amplitude: Float,
     elapsedMs: Long,
     playingClipId: String?,
-    onSelectCat: (String) -> Unit,
-    onAddCat: (String, CatPersonality) -> Unit,
+    onAddCat: (String, CatPersonality, String?) -> Unit,
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
     onImportAudio: (android.net.Uri) -> Unit,
@@ -88,7 +87,10 @@ fun TranslateScreen(
 ) {
     val context = LocalContext.current
     var showDemoOptions by remember { mutableStateOf(false) }
+    var addCatForClipId by remember { mutableStateOf<String?>(null) }
     var showAddCatDialog by remember { mutableStateOf(false) }
+
+    val isMultiCat = uiState.cats.size >= 2
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -127,13 +129,18 @@ fun TranslateScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Listening for ${uiState.activeCat.name} • ${uiState.activeCat.personality.displayName}",
+                    text = when {
+                        !isMultiCat -> "Listening for ${uiState.activeCat.name} • ${uiState.activeCat.personality.displayName}"
+                        uiState.voiceIdMetrics.isActive -> "Auto-detecting across ${uiState.cats.size} cats"
+                        else -> "Auto-detect warming up • ${uiState.cats.size} cats"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            val badgeActive = if (isMultiCat) uiState.voiceIdMetrics.isActive else uiState.modelMetrics.isActive
             Surface(
-                color = if (uiState.modelMetrics.isActive) {
+                color = if (badgeActive) {
                     MaterialTheme.colorScheme.secondaryContainer
                 } else {
                     MaterialTheme.colorScheme.surfaceVariant
@@ -141,13 +148,14 @@ fun TranslateScreen(
                 shape = RoundedCornerShape(20.dp),
             ) {
                 Text(
-                    text = if (uiState.modelMetrics.isActive) {
-                        "Personal (${uiState.modelMetrics.trainedClipCount})"
-                    } else {
-                        "Day-1 Offline"
+                    text = when {
+                        isMultiCat && uiState.voiceIdMetrics.isActive -> "Auto-ID On"
+                        isMultiCat -> "Auto-ID Learning"
+                        uiState.modelMetrics.isActive -> "Personal (${uiState.modelMetrics.trainedClipCount})"
+                        else -> "Day-1 Offline"
                     },
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (uiState.modelMetrics.isActive) {
+                    color = if (badgeActive) {
                         MaterialTheme.colorScheme.onSecondaryContainer
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -157,20 +165,7 @@ fun TranslateScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // 1-tap Cat Switcher
-        CatSwitcherBar(
-            cats = uiState.cats,
-            activeCatId = uiState.activeCat.id,
-            clipCountsByCat = uiState.clipCountsByCat,
-            onSelectCat = { catId ->
-                if (!isRecording && !uiState.isProcessing) onSelectCat(catId)
-            },
-            onAddCatClick = { showAddCatDialog = true },
-        )
-
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(20.dp))
 
         // Main Record Button with live amplitude ring
         Box(
@@ -236,7 +231,11 @@ fun TranslateScreen(
 
         if (isRecording) {
             Text(
-                text = "Recording ${uiState.activeCat.name}… ${"%.1f".format(elapsedMs / 1000f)}s (tap Stop when done)",
+                text = if (isMultiCat) {
+                    "Recording meow… ${"%.1f".format(elapsedMs / 1000f)}s (tap Stop when done)"
+                } else {
+                    "Recording ${uiState.activeCat.name}… ${"%.1f".format(elapsedMs / 1000f)}s (tap Stop when done)"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
                 fontWeight = FontWeight.Medium,
@@ -245,11 +244,18 @@ fun TranslateScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Analyzing vocalization on-device…", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = if (isMultiCat) "Identifying cat & analyzing meow…" else "Analyzing vocalization on-device…",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
         } else {
             Text(
-                text = "Tap to record ${uiState.activeCat.name}, or import a saved audio clip",
+                text = if (isMultiCat) {
+                    "Tap to record any cat, or import a saved audio clip"
+                } else {
+                    "Tap to record ${uiState.activeCat.name}, or import a saved audio clip"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -359,13 +365,16 @@ fun TranslateScreen(
         if (latest != null) {
             TranslationResultCard(
                 latest = latest,
-                activeCat = uiState.activeCat,
-                otherCats = uiState.cats.filter { it.id != latest.clip.catId },
+                cats = uiState.cats,
                 intents = uiState.intents,
                 isPlaying = playingClipId == latest.clip.id,
                 onTogglePlay = { onTogglePlay(latest.clip.id, latest.clip.filePath) },
                 onConfirmIntent = { intent -> onConfirmIntent(latest.clip.id, intent) },
                 onReassignCat = { targetCatId -> onReassignClipCat(latest.clip.id, targetCatId) },
+                onAddCatForClip = {
+                    addCatForClipId = latest.clip.id
+                    showAddCatDialog = true
+                },
             )
         } else {
             Card(
@@ -386,13 +395,21 @@ fun TranslateScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Ready to translate ${uiState.activeCat.name}",
+                        text = if (isMultiCat) {
+                            "Ready to auto-detect & translate"
+                        } else {
+                            "Ready to translate ${uiState.activeCat.name}"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Every clip you confirm or correct teaches CatSpeak ${uiState.activeCat.name}'s personal dialect—100% offline.",
+                        text = if (isMultiCat) {
+                            "Record any cat—CatSpeak auto-detects who meowed (or lets you pick) and translates their dialect offline."
+                        } else {
+                            "Every clip you confirm or correct teaches CatSpeak ${uiState.activeCat.name}'s personal dialect—100% offline."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -404,8 +421,13 @@ fun TranslateScreen(
 
     if (showAddCatDialog) {
         AddCatDialog(
-            onDismiss = { showAddCatDialog = false },
-            onConfirm = { name, personality -> onAddCat(name, personality) },
+            onDismiss = {
+                showAddCatDialog = false
+                addCatForClipId = null
+            },
+            onConfirm = { name, personality ->
+                onAddCat(name, personality, addCatForClipId)
+            },
         )
     }
 }
@@ -414,68 +436,33 @@ fun TranslateScreen(
 @Composable
 private fun TranslationResultCard(
     latest: LatestTranslation,
-    activeCat: CatProfile,
-    otherCats: List<CatProfile>,
+    cats: List<CatProfile>,
     intents: List<String>,
     isPlaying: Boolean,
     onTogglePlay: () -> Unit,
     onConfirmIntent: (String) -> Unit,
     onReassignCat: (String) -> Unit,
+    onAddCatForClip: () -> Unit,
 ) {
     val clip = latest.clip
     val pct = (clip.confidence * 100).toInt()
+    val assignedCat = cats.firstOrNull { it.id == clip.catId }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
-            // Auto Cat-ID mismatch banner
-            latest.suggestedCat?.let { suggestion ->
-                Surface(
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SwapHoriz,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column {
-                                Text(
-                                    text = "Sounds like ${suggestion.catName} (${(suggestion.confidence * 100).toInt()}%)",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                )
-                                Text(
-                                    text = "Recorded under ${activeCat.name} by accident?",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        FilledTonalButton(onClick = { onReassignCat(suggestion.catId) }) {
-                            Text("Switch")
-                        }
-                    }
-                }
-            }
+            // Cat Detection & Human Adjustment / Assignment Section
+            CatDetectionSection(
+                detection = latest.catDetection,
+                cats = cats,
+                selectedCatId = clip.catId,
+                onSelectCat = onReassignCat,
+                onAddCatClick = onAddCatForClip,
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -552,10 +539,10 @@ private fun TranslationResultCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (clip.isLabeled) {
-                        "Labeled as ${clip.confirmedIntent} ✓"
-                    } else {
-                        "Was this right? Teach ${activeCat.name}'s model:"
+                    text = when {
+                        clip.isLabeled -> "Labeled as ${clip.confirmedIntent} ✓"
+                        assignedCat != null -> "Was this right? Teach ${assignedCat.name}'s model:"
+                        else -> "Was this right? Label this meow:"
                     },
                     style = MaterialTheme.typography.labelLarge,
                     color = if (clip.isLabeled) {
@@ -576,7 +563,11 @@ private fun TranslationResultCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Or pick what ${activeCat.name} actually wanted:",
+                text = if (assignedCat != null) {
+                    "Or pick what ${assignedCat.name} actually wanted:"
+                } else {
+                    "Or pick what they actually wanted:"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -594,33 +585,165 @@ private fun TranslationResultCard(
                     )
                 }
             }
+        }
+    }
+}
 
-            // Manual reassign option when there are multiple cats
-            if (otherCats.isNotEmpty() && latest.suggestedCat == null) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = "Wrong cat? Move this clip to:",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CatDetectionSection(
+    detection: CatDetectionInfo,
+    cats: List<CatProfile>,
+    selectedCatId: String?,
+    onSelectCat: (String) -> Unit,
+    onAddCatClick: () -> Unit,
+) {
+    val containerColor = when (detection) {
+        is CatDetectionInfo.AutoDetected -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+        is CatDetectionInfo.NotEnoughData, is CatDetectionInfo.Uncertain ->
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f)
+        is CatDetectionInfo.ManuallySet, is CatDetectionInfo.SingleCat ->
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    }
+    val contentColor = when (detection) {
+        is CatDetectionInfo.AutoDetected -> MaterialTheme.colorScheme.onSecondaryContainer
+        is CatDetectionInfo.NotEnoughData, is CatDetectionInfo.Uncertain ->
+            MaterialTheme.colorScheme.onTertiaryContainer
+        is CatDetectionInfo.ManuallySet, is CatDetectionInfo.SingleCat ->
+            MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val title = when (detection) {
+        is CatDetectionInfo.AutoDetected ->
+            "Auto-detected: ${detection.cat.name} (${(detection.confidence * 100).toInt()}%)"
+        is CatDetectionInfo.NotEnoughData ->
+            "Who meowed?"
+        is CatDetectionInfo.Uncertain ->
+            "Couldn't tell which cat meowed"
+        is CatDetectionInfo.ManuallySet ->
+            "Cat: ${detection.cat.name}"
+        is CatDetectionInfo.SingleCat ->
+            detection.cat.name
+    }
+
+    val subtitle = when (detection) {
+        is CatDetectionInfo.AutoDetected ->
+            "Tap another cat below if this wasn't ${detection.cat.name}"
+        is CatDetectionInfo.NotEnoughData ->
+            "Not enough data to auto-detect yet (need ${detection.minClipsPerCat}+ clips for ${detection.requiredCatCount}+ cats). Set the cat:"
+        is CatDetectionInfo.Uncertain ->
+            detection.bestGuess?.let { guess ->
+                "Closest match: ${guess.catName} (${(guess.confidence * 100).toInt()}%). Pick who it was:"
+            } ?: "Pick which cat meowed:"
+        is CatDetectionInfo.ManuallySet ->
+            "Set manually • tap another cat to adjust"
+        is CatDetectionInfo.SingleCat ->
+            null
+    }
+
+    // Order cats with best guess first when uncertain
+    val orderedCats = remember(cats, detection) {
+        val guessId = (detection as? CatDetectionInfo.Uncertain)?.bestGuess?.catId
+        if (guessId != null) {
+            cats.sortedByDescending { it.id == guessId }
+        } else {
+            cats
+        }
+    }
+
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = if (detection is CatDetectionInfo.AutoDetected) {
+                            Icons.Default.AutoAwesome
+                        } else {
+                            Icons.Default.Pets
+                        },
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = contentColor,
+                        )
+                        if (subtitle != null) {
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = contentColor.copy(alpha = 0.85f),
+                            )
+                        }
+                    }
+                }
+                if (detection is CatDetectionInfo.SingleCat) {
+                    AssistChip(
+                        onClick = onAddCatClick,
+                        label = { Text("Add cat") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = "Add cat",
+                                modifier = Modifier.size(14.dp),
+                            )
+                        },
+                    )
+                }
+            }
+
+            if (detection !is CatDetectionInfo.SingleCat) {
+                Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    otherCats.forEach { other ->
-                        AssistChip(
-                            onClick = { onReassignCat(other.id) },
-                            label = { Text(other.name) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Default.SwapHoriz,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                    orderedCats.forEach { cat ->
+                        val isSelected = cat.id == selectedCatId
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectCat(cat.id) },
+                            label = { Text(cat.name) },
+                            leadingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
                             },
                         )
                     }
+                    AssistChip(
+                        onClick = onAddCatClick,
+                        label = { Text("New cat") },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = "Add cat",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                    )
                 }
             }
         }

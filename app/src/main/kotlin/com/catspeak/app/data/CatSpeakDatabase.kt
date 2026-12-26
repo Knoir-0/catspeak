@@ -195,9 +195,10 @@ class CatSpeakDatabase(context: Context) :
         val source = runCatching { PredictionSource.valueOf(srcName) }
             .getOrDefault(PredictionSource.BASELINE)
         val confirmedIdx = c.getColumnIndexOrThrow("confirmed_intent")
+        val rawCatId = c.getString(c.getColumnIndexOrThrow("cat_id"))
         return MeowClip(
             id = c.getString(c.getColumnIndexOrThrow("id")),
-            catId = c.getString(c.getColumnIndexOrThrow("cat_id")),
+            catId = rawCatId.ifBlank { null },
             filePath = c.getString(c.getColumnIndexOrThrow("file_path")),
             createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms")),
             durationSec = c.getFloat(c.getColumnIndexOrThrow("duration_sec")),
@@ -218,7 +219,7 @@ class CatSpeakDatabase(context: Context) :
     fun upsertClip(clip: MeowClip) {
         val values = ContentValues().apply {
             put("id", clip.id)
-            put("cat_id", clip.catId)
+            put("cat_id", clip.catId.orEmpty())
             put("file_path", clip.filePath)
             put("created_at_ms", clip.createdAtMs)
             put("duration_sec", clip.durationSec)
@@ -254,14 +255,14 @@ class CatSpeakDatabase(context: Context) :
 
     fun reassignClipCat(
         clipId: String,
-        newCatId: String,
+        newCatId: String?,
         predictedIntent: String,
         confidence: Float,
         source: PredictionSource,
         translationText: String,
     ) {
         val values = ContentValues().apply {
-            put("cat_id", newCatId)
+            put("cat_id", newCatId.orEmpty())
             put("predicted_intent", predictedIntent)
             put("confidence", confidence)
             put("source", source.name)

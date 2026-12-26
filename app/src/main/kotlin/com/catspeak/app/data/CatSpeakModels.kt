@@ -5,7 +5,7 @@ import com.catspeak.app.ml.PredictionSource
 
 data class MeowClip(
     val id: String,
-    val catId: String = CatProfile.DEFAULT_CAT_ID,
+    val catId: String? = CatProfile.DEFAULT_CAT_ID,
     val filePath: String,
     val createdAtMs: Long,
     val durationSec: Float,
@@ -24,6 +24,9 @@ data class MeowClip(
 
     val isLabeled: Boolean
         get() = confirmedIntent != null
+
+    val isCatAssigned: Boolean
+        get() = !catId.isNullOrBlank()
 }
 
 data class CatProfile(

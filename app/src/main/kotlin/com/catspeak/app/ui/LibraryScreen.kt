@@ -64,14 +64,19 @@ fun LibraryScreen(
     onRetrain: () -> Unit,
 ) {
     var selectedFilter by remember { mutableStateOf("All") }
+    var viewingUnassigned by remember { mutableStateOf(false) }
     var editingClip by remember { mutableStateOf<MeowClip?>(null) }
     var showAddCatDialog by remember { mutableStateOf(false) }
 
-    val filteredClips = remember(uiState.clips, selectedFilter) {
+    // Fall back to active cat if all unassigned clips were assigned/deleted
+    val showingUnassigned = viewingUnassigned && uiState.unassignedClips.isNotEmpty()
+    val sourceClips = if (showingUnassigned) uiState.unassignedClips else uiState.clips
+
+    val filteredClips = remember(sourceClips, selectedFilter) {
         when (selectedFilter) {
-            "All" -> uiState.clips
-            "Unlabeled" -> uiState.clips.filter { !it.isLabeled }
-            else -> uiState.clips.filter { it.effectiveIntent == selectedFilter }
+            "All" -> sourceClips
+            "Unlabeled" -> sourceClips.filter { !it.isLabeled }
+            else -> sourceClips.filter { it.effectiveIntent == selectedFilter }
         }
     }
 
@@ -91,11 +96,23 @@ fun LibraryScreen(
 
         CatSwitcherBar(
             cats = uiState.cats,
-            activeCatId = uiState.activeCat.id,
+            activeCatId = if (showingUnassigned) "" else uiState.activeCat.id,
             clipCountsByCat = uiState.clipCountsByCat,
-            onSelectCat = onSelectCat,
+            onSelectCat = { catId ->
+                viewingUnassigned = false
+                onSelectCat(catId)
+            },
             onAddCatClick = { showAddCatDialog = true },
         )
+
+        if (uiState.unassignedClips.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            FilterChip(
+                selected = showingUnassigned,
+                onClick = { viewingUnassigned = !showingUnassigned },
+                label = { Text("Unassigned (${uiState.unassignedClips.size}) — tap to assign cat") },
+            )
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -172,9 +189,9 @@ fun LibraryScreen(
         ) {
             items(filterOptions) { filter ->
                 val count = when (filter) {
-                    "All" -> uiState.clips.size
-                    "Unlabeled" -> uiState.clips.count { !it.isLabeled }
-                    else -> uiState.clips.count { it.effectiveIntent == filter }
+                    "All" -> sourceClips.size
+                    "Unlabeled" -> sourceClips.count { !it.isLabeled }
+                    else -> sourceClips.count { it.effectiveIntent == filter }
                 }
                 FilterChip(
                     selected = selectedFilter == filter,
@@ -253,7 +270,7 @@ fun LibraryScreen(
 
                     if (otherCats.isNotEmpty()) {
                         Text(
-                            text = "Move clip to another cat:",
+                            text = if (clip.isCatAssigned) "Move clip to another cat:" else "Assign clip to a cat:",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                         )

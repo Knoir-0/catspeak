@@ -3,6 +3,7 @@ package com.catspeak.app
 import com.catspeak.app.audio.DemoMeowGenerator
 import com.catspeak.app.ml.AudioAnalyzer
 import com.catspeak.app.ml.BaselineEngine
+import com.catspeak.app.ml.CatDetectionOutcome
 import com.catspeak.app.ml.CatPersonality
 import com.catspeak.app.ml.CatVoiceIdentifier
 import com.catspeak.app.ml.CatVoiceSample
@@ -152,5 +153,49 @@ class CatSpeakMlTest {
         // Same meow when Mochi is already active -> should NOT suggest switching
         val noSuggestion = identifier.suggestAlternateCat(mochiFeatures, activeCatId = "cat_mochi")
         assertNull("Should not suggest switching when active cat matches", noSuggestion)
+    }
+
+    @Test
+    fun catVoiceIdentifierAutoDetectsOrReportsNotEnoughDataAndUncertain() {
+        val identifier = CatVoiceIdentifier()
+
+        val lunaSamples = (0 until 2).map { i ->
+            val f = DemoMeowGenerator.generatePresetWav(
+                tempFolder.newFile("detect_luna_$i.wav"),
+                DemoMeowGenerator.DemoPreset.CURIOUS_TRILL,
+                seed = 400 + i * 7,
+            )
+            CatVoiceSample("dluna_$i", "cat_luna", AudioAnalyzer.analyzeFile(f).featureVector)
+        }
+        val mochiSamples = (0 until 2).map { i ->
+            val f = DemoMeowGenerator.generatePresetWav(
+                tempFolder.newFile("detect_mochi_$i.wav"),
+                DemoMeowGenerator.DemoPreset.ANNOYED_YOWL,
+                seed = 500 + i * 7,
+            )
+            CatVoiceSample("dmochi_$i", "cat_mochi", AudioAnalyzer.analyzeFile(f).featureVector)
+        }
+
+        val testMochiFile = DemoMeowGenerator.generatePresetWav(
+            tempFolder.newFile("detect_mochi_query.wav"),
+            DemoMeowGenerator.DemoPreset.ANNOYED_YOWL,
+            seed = 888,
+        )
+        val testMochiFeatures = AudioAnalyzer.analyzeFile(testMochiFile).featureVector
+
+        // Before training with >=2 cats -> NotEnoughData
+        identifier.train(lunaSamples)
+        assertEquals(CatDetectionOutcome.NotEnoughData, identifier.detectCat(testMochiFeatures))
+
+        // After training with 2 cats (2 clips each) -> auto-detects Mochi
+        identifier.train(lunaSamples + mochiSamples)
+        val outcome = identifier.detectCat(testMochiFeatures)
+        assertTrue("Expected Detected outcome, got $outcome", outcome is CatDetectionOutcome.Detected)
+        assertEquals("cat_mochi", (outcome as CatDetectionOutcome.Detected).prediction.catId)
+
+        // With an impossibly high threshold -> Uncertain with bestGuess still populated
+        val uncertainOutcome = identifier.detectCat(testMochiFeatures, minConfidence = 0.999f)
+        assertTrue("Expected Uncertain outcome, got $uncertainOutcome", uncertainOutcome is CatDetectionOutcome.Uncertain)
+        assertEquals("cat_mochi", (uncertainOutcome as CatDetectionOutcome.Uncertain).bestGuess?.catId)
     }
 }
