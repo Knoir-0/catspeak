@@ -76,8 +76,19 @@ fun TranslateScreen(
     isRecording: Boolean,
     amplitude: Float,
     elapsedMs: Long,
+    isConversationListening: Boolean,
+    isCapturingMeow: Boolean,
+    isMicGated: Boolean,
+    conversationWaveform: List<Float>,
     playingClipId: String?,
     speakingId: String?,
+    onSelectTranslateMode: (TranslateMode) -> Unit,
+    onStartConversation: () -> Unit,
+    onStopConversation: () -> Unit,
+    onCycleSensitivity: () -> Unit,
+    onClearConversation: () -> Unit,
+    onTestConversationDemo: (DemoMeowGenerator.DemoPreset) -> Unit,
+    onToggleAutoSpeak: () -> Unit,
     onAddCat: (String, CatPersonality, String?) -> Unit,
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
@@ -85,6 +96,7 @@ fun TranslateScreen(
     onTestDemo: (DemoMeowGenerator.DemoPreset) -> Unit,
     onConfirmIntent: (String, String) -> Unit,
     onReassignClipCat: (String, String) -> Unit,
+    onDeleteClip: (String) -> Unit,
     onTogglePlay: (String, String) -> Unit,
     onToggleSpeak: (String, String, String?) -> Unit,
 ) {
@@ -98,7 +110,13 @@ fun TranslateScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) onStartRecording()
+        if (granted) {
+            if (uiState.conversation.mode == TranslateMode.CONVERSATION) {
+                onStartConversation()
+            } else {
+                onStartRecording()
+            }
+        }
     }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
@@ -168,8 +186,81 @@ fun TranslateScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
+        // Single Meow | Conversation Mode Switch
+        TranslateModeToggle(
+            selectedMode = uiState.conversation.mode,
+            onSelectMode = onSelectTranslateMode,
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        if (uiState.conversation.mode == TranslateMode.CONVERSATION) {
+            // Banners
+            uiState.errorMessage?.let { err ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = err,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            uiState.statusBanner?.let { msg ->
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = msg,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            ConversationModeSection(
+                uiState = uiState,
+                isListening = isConversationListening,
+                isCapturingMeow = isCapturingMeow,
+                isMicGated = isMicGated,
+                waveformBars = conversationWaveform,
+                playingClipId = playingClipId,
+                speakingId = speakingId,
+                onStartListening = {
+                    val hasPerm = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasPerm) {
+                        onStartConversation()
+                    } else {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onStopListening = onStopConversation,
+                onCycleSensitivity = onCycleSensitivity,
+                onClearFeed = onClearConversation,
+                onToggleAutoSpeak = onToggleAutoSpeak,
+                onTestDemo = onTestConversationDemo,
+                onConfirmIntent = onConfirmIntent,
+                onReassignClipCat = onReassignClipCat,
+                onDeleteClip = onDeleteClip,
+                onTogglePlay = onTogglePlay,
+                onToggleSpeak = onToggleSpeak,
+            )
+        } else {
         // Main Record Button with live amplitude ring
         Box(
             contentAlignment = Alignment.Center,
@@ -423,6 +514,7 @@ fun TranslateScreen(
                     )
                 }
             }
+        }
         }
     }
 

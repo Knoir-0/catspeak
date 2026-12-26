@@ -1,0 +1,416 @@
+package dev.knoir.catspeak.audio
+
+import android.annotation.SuppressLint
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import dev.knoir.catspeak.ml.AcousticAnalysis
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.sqrt
+
+enum class ConversationSensitivity(
+    val displayName: String,
+    val startMultiplier: Float,
+    val minStartRms: Float,
+    val endMultiplier: Float,
+) {
+    QUIET(
+        displayName = "Quiet",
+        startMultiplier = 2.6f,
+        minStartRms = 0.018f,
+        endMultiplier = 1.6f,
+    ),
+    NORMAL(
+        displayName = "Normal",
+        startMultiplier = 3.2f,
+        minStartRms = 0.026f,
+        endMultiplier = 1.8f,
+    ),
+    NOISY(
+        displayName = "Noisy",
+        startMultiplier = 4.2f,
+        minStartRms = 0.042f,
+        endMultiplier = 2.2f,
+    );
+
+    fun next(): ConversationSensitivity {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
+data class MeowGateResult(
+    val passed: Boolean,
+    val reason: String? = null,
+)
+
+/**
+ * Stage 2 feline vocalization gate: filters out room thuds, claps, broadband noise,
+ * and low-pitched non-feline sounds before saving or translating a live-clipped candidate.
+ */
+object MeowAcousticGate {
+    const val MIN_ACTIVE_DURATION_SEC = 0.14f
+    const val MAX_ACTIVE_DURATION_SEC = 3.8f
+    const val MIN_FELINE_PITCH_HZ = 210f
+    const val MAX_FELINE_PITCH_HZ = 1450f
+    const val MIN_VOICED_RATIO = 0.22f
+    const val MIN_RMS_ENERGY = 0.012f
+
+    fun evaluate(analysis: AcousticAnalysis): MeowGateResult {
+        if (analysis.activeDurationSec < MIN_ACTIVE_DURATION_SEC) {
+            return MeowGateResult(false, "Too brief (${"%.2f".format(analysis.activeDurationSec)}s)")
+        }
+        if (analysis.activeDurationSec > MAX_ACTIVE_DURATION_SEC) {
+            return MeowGateResult(false, "Too long (${"%.1f".format(analysis.activeDurationSec)}s)")
+        }
+        if (analysis.rmsEnergy < MIN_RMS_ENERGY) {
+            return MeowGateResult(false, "Too quiet")
+        }
+        if (analysis.voicedRatio < MIN_VOICED_RATIO) {
+            return MeowGateResult(false, "Unvoiced room noise")
+        }
+        if (analysis.meanPitchHz < MIN_FELINE_PITCH_HZ || analysis.meanPitchHz > MAX_FELINE_PITCH_HZ) {
+            return MeowGateResult(
+                false,
+                "Pitch outside cat range (${analysis.meanPitchHz.toInt()} Hz)",
+            )
+        }
+        return MeowGateResult(true, null)
+    }
+}
+
+data class SegmenterStepResult(
+    val rms: Float,
+    val amplitude: Float,
+    val isCapturing: Boolean,
+    val isGated: Boolean,
+    val completedClip: ShortArray? = null,
+)
+
+/**
+ * Pure-Kotlin streaming VAD + ring-buffer segmenter for continuous meow detection.
+ *
+ * - Keeps a 300 ms pre-roll ring buffer so the onset of a meow is never clipped.
+ * - Adapts to the room noise floor while idle.
+ * - Holds capture open for 500 ms of hang time so multi-burst meows stay together.
+ * - Supports half-duplex gating (e.g. while TTS is speaking) plus a 400 ms post-gate cooldown.
+ */
+class LiveMeowSegmenter(
+    private val sampleRate: Int = WavUtils.SAMPLE_RATE,
+    initialSensitivity: ConversationSensitivity = ConversationSensitivity.NORMAL,
+    preRollMs: Int = 300,
+    hangMs: Int = 500,
+    minVoiceMs: Int = 160,
+    maxClipMs: Int = 3500,
+    postGateCooldownMs: Int = 400,
+) {
+    private val preRollCapacity = (sampleRate * preRollMs) / 1000
+    private val hangLimitSamples = (sampleRate * hangMs) / 1000
+    private val minVoiceSamples = (sampleRate * minVoiceMs) / 1000
+    private val maxClipSamples = (sampleRate * maxClipMs) / 1000
+    private val cooldownLimitSamples = (sampleRate * postGateCooldownMs) / 1000
+
+    private val preRollBuffer = ShortArray(preRollCapacity.coerceAtLeast(1))
+    private var preRollWritePos = 0
+    private var preRollFilled = 0
+
+    private val activeChunks = mutableListOf<ShortArray>()
+    private var activeTotalSamples = 0
+    private var voicedSamples = 0
+    private var silentHangSamples = 0
+    private var capturing = false
+
+    private var noiseFloorRms = 0.008f
+    @Volatile
+    private var sensitivity: ConversationSensitivity = initialSensitivity
+
+    @Volatile
+    private var gated = false
+    private var cooldownRemainingSamples = 0
+
+    fun setSensitivity(newSensitivity: ConversationSensitivity) {
+        sensitivity = newSensitivity
+    }
+
+    fun getSensitivity(): ConversationSensitivity = sensitivity
+
+    fun setGated(isGated: Boolean) {
+        if (isGated) {
+            gated = true
+            cooldownRemainingSamples = cooldownLimitSamples
+            resetCaptureLocked()
+        } else if (gated) {
+            gated = false
+            cooldownRemainingSamples = cooldownLimitSamples
+        }
+    }
+
+    fun reset() {
+        resetCaptureLocked()
+        preRollWritePos = 0
+        preRollFilled = 0
+        noiseFloorRms = 0.008f
+        cooldownRemainingSamples = 0
+    }
+
+    fun processChunk(samples: ShortArray, count: Int = samples.size): SegmenterStepResult {
+        if (count <= 0) {
+            return SegmenterStepResult(0f, 0f, capturing, gated || cooldownRemainingSamples > 0, null)
+        }
+        val chunk = if (count == samples.size) samples else samples.copyOf(count)
+        val rms = computeRms(chunk)
+        val amplitude = (rms * 4.5f).coerceIn(0f, 1f)
+
+        // Half-duplex gate while TTS or clip playback is active (+ post-speech cooldown)
+        if (gated) {
+            resetCaptureLocked()
+            return SegmenterStepResult(rms, amplitude, isCapturing = false, isGated = true, completedClip = null)
+        }
+        if (cooldownRemainingSamples > 0) {
+            cooldownRemainingSamples = (cooldownRemainingSamples - chunk.size).coerceAtLeast(0)
+            appendPreRoll(chunk)
+            return SegmenterStepResult(rms, amplitude, isCapturing = false, isGated = true, completedClip = null)
+        }
+
+        val sens = sensitivity
+        val startThreshold = maxOf(sens.minStartRms, noiseFloorRms * sens.startMultiplier)
+        val endThreshold = maxOf(sens.minStartRms * 0.55f, noiseFloorRms * sens.endMultiplier)
+
+        if (!capturing) {
+            if (rms >= startThreshold) {
+                capturing = true
+                activeChunks.clear()
+                activeTotalSamples = 0
+                voicedSamples = chunk.size
+                silentHangSamples = 0
+
+                val preRoll = snapshotPreRoll()
+                if (preRoll.isNotEmpty()) {
+                    activeChunks.add(preRoll)
+                    activeTotalSamples += preRoll.size
+                }
+                activeChunks.add(chunk)
+                activeTotalSamples += chunk.size
+                return SegmenterStepResult(rms, amplitude, isCapturing = true, isGated = false, completedClip = null)
+            } else {
+                // Adapt ambient room noise floor gently when idle
+                noiseFloorRms = (noiseFloorRms * 0.96f + rms * 0.04f).coerceIn(0.003f, 0.06f)
+                appendPreRoll(chunk)
+                return SegmenterStepResult(rms, amplitude, isCapturing = false, isGated = false, completedClip = null)
+            }
+        } else {
+            activeChunks.add(chunk)
+            activeTotalSamples += chunk.size
+
+            if (rms >= endThreshold) {
+                voicedSamples += chunk.size
+                silentHangSamples = 0
+            } else {
+                silentHangSamples += chunk.size
+            }
+
+            val hitHangLimit = silentHangSamples >= hangLimitSamples
+            val hitMaxDuration = activeTotalSamples >= maxClipSamples
+
+            if (hitHangLimit || hitMaxDuration) {
+                val clip = if (voicedSamples >= minVoiceSamples) {
+                    mergeActiveChunks()
+                } else {
+                    null
+                }
+                resetCaptureLocked()
+                appendPreRoll(chunk)
+                return SegmenterStepResult(
+                    rms = rms,
+                    amplitude = amplitude,
+                    isCapturing = false,
+                    isGated = false,
+                    completedClip = clip,
+                )
+            }
+
+            return SegmenterStepResult(rms, amplitude, isCapturing = true, isGated = false, completedClip = null)
+        }
+    }
+
+    private fun resetCaptureLocked() {
+        capturing = false
+        activeChunks.clear()
+        activeTotalSamples = 0
+        voicedSamples = 0
+        silentHangSamples = 0
+    }
+
+    private fun appendPreRoll(chunk: ShortArray) {
+        val cap = preRollBuffer.size
+        for (sample in chunk) {
+            preRollBuffer[preRollWritePos] = sample
+            preRollWritePos = (preRollWritePos + 1) % cap
+            if (preRollFilled < cap) preRollFilled++
+        }
+    }
+
+    private fun snapshotPreRoll(): ShortArray {
+        if (preRollFilled == 0) return ShortArray(0)
+        val cap = preRollBuffer.size
+        val out = ShortArray(preRollFilled)
+        val start = (preRollWritePos - preRollFilled + cap) % cap
+        for (i in 0 until preRollFilled) {
+            out[i] = preRollBuffer[(start + i) % cap]
+        }
+        return out
+    }
+
+    private fun mergeActiveChunks(): ShortArray {
+        val merged = ShortArray(activeTotalSamples)
+        var offset = 0
+        for (c in activeChunks) {
+            c.copyInto(merged, offset)
+            offset += c.size
+        }
+        return merged
+    }
+
+    private fun computeRms(chunk: ShortArray): Float {
+        if (chunk.isEmpty()) return 0f
+        var sumSq = 0.0
+        for (s in chunk) {
+            val norm = s / 32768.0
+            sumSq += norm * norm
+        }
+        return sqrt(sumSq / chunk.size).toFloat()
+    }
+}
+
+/**
+ * Foreground microphone listener that continuously streams 16 kHz mono PCM through
+ * [LiveMeowSegmenter] and dispatches clipped candidate vocalizations.
+ */
+class LiveMeowDetector {
+    private var audioRecord: AudioRecord? = null
+    private var listeningJob: Job? = null
+    private val segmenter = LiveMeowSegmenter()
+
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _isCapturingMeow = MutableStateFlow(false)
+    val isCapturingMeow: StateFlow<Boolean> = _isCapturingMeow.asStateFlow()
+
+    private val _isGated = MutableStateFlow(false)
+    val isGated: StateFlow<Boolean> = _isGated.asStateFlow()
+
+    private val _amplitude = MutableStateFlow(0f)
+    val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
+
+    private val _waveformBars = MutableStateFlow(List(WAVEFORM_BAR_COUNT) { 0f })
+    val waveformBars: StateFlow<List<Float>> = _waveformBars.asStateFlow()
+
+    fun setSensitivity(sensitivity: ConversationSensitivity) {
+        segmenter.setSensitivity(sensitivity)
+    }
+
+    fun setGated(gated: Boolean) {
+        segmenter.setGated(gated)
+        if (gated) {
+            _isCapturingMeow.value = false
+            _isGated.value = true
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun start(
+        scope: CoroutineScope,
+        sensitivity: ConversationSensitivity = ConversationSensitivity.NORMAL,
+        onCandidateClip: (ShortArray) -> Unit,
+    ): Result<Unit> {
+        if (_isListening.value) return Result.success(Unit)
+        val minBuf = AudioRecord.getMinBufferSize(
+            WavUtils.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) {
+            return Result.failure(IllegalStateException("AudioRecord buffer size unavailable ($minBuf)"))
+        }
+        val bufferSize = maxOf(minBuf * 2, 4096)
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            WavUtils.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufferSize,
+        )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return Result.failure(IllegalStateException("Microphone initialization failed"))
+        }
+
+        segmenter.reset()
+        segmenter.setSensitivity(sensitivity)
+        audioRecord = recorder
+        _amplitude.value = 0f
+        _isCapturingMeow.value = false
+        _isGated.value = false
+        _waveformBars.value = List(WAVEFORM_BAR_COUNT) { 0f }
+        _isListening.value = true
+
+        recorder.startRecording()
+        listeningJob = scope.launch(Dispatchers.IO) {
+            val readBuf = ShortArray(512) // 32 ms frames at 16 kHz
+            val bars = ArrayDeque<Float>(WAVEFORM_BAR_COUNT)
+            repeat(WAVEFORM_BAR_COUNT) { bars.addLast(0f) }
+
+            while (isActive && _isListening.value) {
+                val read = recorder.read(readBuf, 0, readBuf.size)
+                if (read > 0) {
+                    val step = segmenter.processChunk(readBuf, read)
+                    _amplitude.value = step.amplitude
+                    _isCapturingMeow.value = step.isCapturing
+                    _isGated.value = step.isGated
+
+                    bars.removeFirst()
+                    bars.addLast(if (step.isGated) 0.08f else step.amplitude)
+                    _waveformBars.value = bars.toList()
+
+                    if (step.completedClip != null) {
+                        onCandidateClip(step.completedClip)
+                    }
+                }
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    fun stop() {
+        if (!_isListening.value) return
+        _isListening.value = false
+        listeningJob?.cancel()
+        listeningJob = null
+        audioRecord?.apply {
+            runCatching { stop() }
+            release()
+        }
+        audioRecord = null
+        segmenter.reset()
+        _amplitude.value = 0f
+        _isCapturingMeow.value = false
+        _isGated.value = false
+        _waveformBars.value = List(WAVEFORM_BAR_COUNT) { 0f }
+    }
+
+    fun release() {
+        stop()
+    }
+
+    companion object {
+        const val WAVEFORM_BAR_COUNT = 28
+    }
+}

@@ -27,6 +27,10 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
     val isRecording by viewModel.isRecording.collectAsState()
     val amplitude by viewModel.amplitude.collectAsState()
     val elapsedMs by viewModel.elapsedMs.collectAsState()
+    val isConversationListening by viewModel.isConversationListening.collectAsState()
+    val isCapturingMeow by viewModel.isCapturingMeow.collectAsState()
+    val isMicGated by viewModel.isMicGated.collectAsState()
+    val conversationWaveform by viewModel.conversationWaveform.collectAsState()
     val playingClipId by viewModel.playingClipId.collectAsState()
     val speakingId by viewModel.speakingId.collectAsState()
 
@@ -67,8 +71,19 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                     isRecording = isRecording,
                     amplitude = amplitude,
                     elapsedMs = elapsedMs,
+                    isConversationListening = isConversationListening,
+                    isCapturingMeow = isCapturingMeow,
+                    isMicGated = isMicGated,
+                    conversationWaveform = conversationWaveform,
                     playingClipId = playingClipId,
                     speakingId = speakingId,
+                    onSelectTranslateMode = viewModel::setTranslateMode,
+                    onStartConversation = viewModel::startConversationListening,
+                    onStopConversation = viewModel::stopConversationListening,
+                    onCycleSensitivity = viewModel::cycleConversationSensitivity,
+                    onClearConversation = viewModel::clearConversationFeed,
+                    onTestConversationDemo = viewModel::testConversationDemoPreset,
+                    onToggleAutoSpeak = { viewModel.setAutoSpeakEnabled(!uiState.autoSpeakEnabled) },
                     onAddCat = { name, personality, assignClipId ->
                         viewModel.addCat(name, personality, assignClipId)
                     },
@@ -80,6 +95,7 @@ fun CatSpeakApp(viewModel: CatSpeakViewModel = viewModel()) {
                     onReassignClipCat = { clipId, catId ->
                         viewModel.reassignClipToCat(clipId, catId, switchToTargetCat = true)
                     },
+                    onDeleteClip = viewModel::deleteClip,
                     onTogglePlay = viewModel::togglePlay,
                     onToggleSpeak = viewModel::toggleSpeakTranslation,
                 )

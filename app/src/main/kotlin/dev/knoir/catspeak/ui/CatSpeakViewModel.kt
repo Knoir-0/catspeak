@@ -8,8 +8,12 @@ import dev.knoir.catspeak.audio.AudioImporter
 import dev.knoir.catspeak.audio.CatSpeechEngine
 import dev.knoir.catspeak.audio.CatVoicePreset
 import dev.knoir.catspeak.audio.ClipPlayer
+import dev.knoir.catspeak.audio.ConversationSensitivity
 import dev.knoir.catspeak.audio.DemoMeowGenerator
+import dev.knoir.catspeak.audio.LiveMeowDetector
+import dev.knoir.catspeak.audio.MeowAcousticGate
 import dev.knoir.catspeak.audio.WavRecorder
+import dev.knoir.catspeak.audio.WavUtils
 import dev.knoir.catspeak.data.CatProfile
 import dev.knoir.catspeak.data.CatSpeakDatabase
 import dev.knoir.catspeak.data.MeowClip
@@ -39,6 +43,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,6 +98,27 @@ data class LlmUiState(
     val errorMessage: String? = null,
 )
 
+enum class TranslateMode {
+    SINGLE,
+    CONVERSATION,
+}
+
+data class ConversationTurn(
+    val clip: MeowClip,
+    val catDetection: CatDetectionInfo,
+    val usedLlm: Boolean = false,
+    val llmModelName: String? = null,
+)
+
+data class ConversationUiState(
+    val mode: TranslateMode = TranslateMode.SINGLE,
+    val sensitivity: ConversationSensitivity = ConversationSensitivity.NORMAL,
+    val turns: List<ConversationTurn> = emptyList(),
+    val isTranslatingClip: Boolean = false,
+    val filteredNoiseCount: Int = 0,
+    val lastFilteredReason: String? = null,
+)
+
 data class CatSpeakUiState(
     val cats: List<CatProfile> = listOf(CatProfile()),
     val activeCat: CatProfile = CatProfile(),
@@ -106,6 +132,7 @@ data class CatSpeakUiState(
     val llmState: LlmUiState = LlmUiState(),
     val autoSpeakEnabled: Boolean = true,
     val latestTranslation: LatestTranslation? = null,
+    val conversation: ConversationUiState = ConversationUiState(),
     val isProcessing: Boolean = false,
     val statusBanner: String? = null,
     val errorMessage: String? = null,
@@ -118,6 +145,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     private val db = CatSpeakDatabase(application)
     private val clipsDir = File(application.filesDir, "clips").apply { mkdirs() }
     private val recorder = WavRecorder()
+    private val liveDetector = LiveMeowDetector()
     private val player = ClipPlayer()
     private val speechEngine = CatSpeechEngine(application)
     private val personalClassifier = PersonalClassifier()
@@ -128,6 +156,10 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
     val isRecording: StateFlow<Boolean> = recorder.isRecording
     val amplitude: StateFlow<Float> = recorder.amplitude
     val elapsedMs: StateFlow<Long> = recorder.elapsedMs
+    val isConversationListening: StateFlow<Boolean> = liveDetector.isListening
+    val isCapturingMeow: StateFlow<Boolean> = liveDetector.isCapturingMeow
+    val isMicGated: StateFlow<Boolean> = liveDetector.isGated
+    val conversationWaveform: StateFlow<List<Float>> = liveDetector.waveformBars
     val playingClipId: StateFlow<String?> = player.playingClipId
     val speakingId: StateFlow<String?> = speechEngine.speakingId
 
@@ -136,6 +168,17 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
 
     init {
         loadInitialState()
+        observeAudioOutputForHalfDuplexGate()
+    }
+
+    private fun observeAudioOutputForHalfDuplexGate() {
+        viewModelScope.launch {
+            combine(speechEngine.speakingId, player.playingClipId) { speaking, playing ->
+                speaking != null || playing != null
+            }.collect { isAudioPlaying ->
+                liveDetector.setGated(isAudioPlaying)
+            }
+        }
     }
 
     private fun loadInitialState() {
@@ -377,6 +420,17 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     latest
                 }
             }
+            val updatedTurns = _uiState.value.conversation.turns.map { turn ->
+                if (assignClipId != null && turn.clip.id == assignClipId) {
+                    val movedClip = allClips.firstOrNull { it.id == assignClipId } ?: turn.clip
+                    turn.copy(
+                        clip = movedClip,
+                        catDetection = CatDetectionInfo.ManuallySet(newCat),
+                    )
+                } else {
+                    turn
+                }
+            }
             val banner = if (assignClipId != null) {
                 "Added ${newCat.name} and assigned this meow"
             } else {
@@ -392,6 +446,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
                     latestTranslation = updatedLatest,
+                    conversation = it.conversation.copy(turns = updatedTurns),
                     statusBanner = banner,
                 )
             }
@@ -423,6 +478,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             val metrics = trainClassifierFromClips(activeClips)
             val voiceMetrics = trainVoiceIdFromClips(allClips)
             val updatedLatest = _uiState.value.latestTranslation?.takeIf { it.clip.catId != catId }
+            val updatedTurns = _uiState.value.conversation.turns.filterNot { it.clip.catId == catId }
 
             _uiState.update {
                 it.copy(
@@ -434,14 +490,124 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
                     latestTranslation = updatedLatest,
+                    conversation = it.conversation.copy(turns = updatedTurns),
                     statusBanner = "Removed $removedName",
                 )
             }
         }
     }
 
+    fun setTranslateMode(mode: TranslateMode) {
+        if (_uiState.value.conversation.mode == mode) return
+        if (mode == TranslateMode.SINGLE) {
+            stopConversationListening()
+        } else if (recorder.isRecording.value) {
+            viewModelScope.launch(Dispatchers.IO) { recorder.stop() }
+        }
+        _uiState.update {
+            it.copy(conversation = it.conversation.copy(mode = mode))
+        }
+    }
+
+    fun startConversationListening() {
+        clearMessages()
+        player.stop()
+        speechEngine.stop()
+        if (recorder.isRecording.value) {
+            viewModelScope.launch(Dispatchers.IO) { recorder.stop() }
+        }
+        val sensitivity = _uiState.value.conversation.sensitivity
+        val res = liveDetector.start(
+            scope = viewModelScope,
+            sensitivity = sensitivity,
+            onCandidateClip = { pcm ->
+                viewModelScope.launch {
+                    handleLiveCandidateClip(pcm)
+                }
+            },
+        )
+        res.onFailure { err ->
+            _uiState.update { it.copy(errorMessage = err.message ?: "Could not start live listening") }
+        }
+    }
+
+    fun stopConversationListening() {
+        liveDetector.stop()
+    }
+
+    fun cycleConversationSensitivity() {
+        val next = _uiState.value.conversation.sensitivity.next()
+        liveDetector.setSensitivity(next)
+        _uiState.update {
+            it.copy(conversation = it.conversation.copy(sensitivity = next))
+        }
+    }
+
+    fun clearConversationFeed() {
+        _uiState.update {
+            it.copy(
+                conversation = it.conversation.copy(
+                    turns = emptyList(),
+                    filteredNoiseCount = 0,
+                    lastFilteredReason = null,
+                ),
+            )
+        }
+    }
+
+    fun testConversationDemoPreset(preset: DemoMeowGenerator.DemoPreset) {
+        clearMessages()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    conversation = it.conversation.copy(isTranslatingClip = true),
+                    errorMessage = null,
+                )
+            }
+            val id = UUID.randomUUID().toString()
+            val destFile = File(clipsDir, "conv_demo_${preset.name.lowercase()}_$id.wav")
+            val generated = withContext(Dispatchers.IO) {
+                DemoMeowGenerator.generatePresetWav(destFile, preset)
+            }
+            processAudioFile(generated, appendToConversation = true)
+        }
+    }
+
+    private suspend fun handleLiveCandidateClip(pcmShorts: ShortArray) {
+        val floatSamples = FloatArray(pcmShorts.size) { i -> pcmShorts[i] / 32768f }
+        val preAnalysis = withContext(Dispatchers.Default) {
+            AudioAnalyzer.analyzeSamples(floatSamples, WavUtils.SAMPLE_RATE)
+        }
+        val gate = MeowAcousticGate.evaluate(preAnalysis)
+        if (!gate.passed) {
+            _uiState.update { state ->
+                state.copy(
+                    conversation = state.conversation.copy(
+                        filteredNoiseCount = state.conversation.filteredNoiseCount + 1,
+                        lastFilteredReason = gate.reason,
+                    ),
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                conversation = it.conversation.copy(isTranslatingClip = true),
+                errorMessage = null,
+            )
+        }
+        val id = UUID.randomUUID().toString()
+        val outFile = File(clipsDir, "conv_$id.wav")
+        withContext(Dispatchers.IO) {
+            WavUtils.writeMono16BitPcmShorts(outFile, pcmShorts, WavUtils.SAMPLE_RATE)
+        }
+        processAudioFile(outFile, appendToConversation = true, precomputedAnalysis = preAnalysis)
+    }
+
     fun startRecording() {
         clearMessages()
+        stopConversationListening()
         player.stop()
         speechEngine.stop()
         val id = UUID.randomUUID().toString()
@@ -516,10 +682,14 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         val latest: LatestTranslation,
     )
 
-    private suspend fun processAudioFile(wavFile: File) {
+    private suspend fun processAudioFile(
+        wavFile: File,
+        appendToConversation: Boolean = false,
+        precomputedAnalysis: AcousticAnalysis? = null,
+    ) {
         val result = withContext(Dispatchers.IO) {
             runCatching {
-                val analysis = AudioAnalyzer.analyzeFile(wavFile)
+                val analysis = precomputedAnalysis ?: AudioAnalyzer.analyzeFile(wavFile)
                 val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
                 val cats = db.getAllCats()
                 val allClipsBefore = db.getAllClips()
@@ -645,8 +815,22 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             }
         }
         result.onSuccess { res ->
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                val updatedConv = if (appendToConversation) {
+                    val newTurn = ConversationTurn(
+                        clip = res.latest.clip,
+                        catDetection = res.latest.catDetection,
+                        usedLlm = res.latest.usedLlm,
+                        llmModelName = res.latest.llmModelName,
+                    )
+                    state.conversation.copy(
+                        turns = state.conversation.turns + newTurn,
+                        isTranslatingClip = false,
+                    )
+                } else {
+                    state.conversation
+                }
+                state.copy(
                     cats = res.cats,
                     activeCat = res.nextActiveCat,
                     clips = res.activeClips,
@@ -654,7 +838,8 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     clipCountsByCat = res.countsByCat,
                     modelMetrics = res.modelMetrics,
                     voiceIdMetrics = res.voiceMetrics,
-                    latestTranslation = res.latest,
+                    latestTranslation = if (appendToConversation) state.latestTranslation else res.latest,
+                    conversation = updatedConv,
                     isProcessing = false,
                 )
             }
@@ -672,6 +857,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isProcessing = false,
+                    conversation = it.conversation.copy(isTranslatingClip = false),
                     errorMessage = "Analysis error: ${err.message ?: "unknown"}",
                 )
             }
@@ -772,6 +958,20 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
+            val updatedTurns = _uiState.value.conversation.turns.map { turn ->
+                if (turn.clip.id == clipId) {
+                    val movedClip = allClipsAfter.firstOrNull { it.id == clipId } ?: turn.clip
+                    turn.copy(
+                        clip = movedClip,
+                        catDetection = CatDetectionInfo.ManuallySet(targetCat),
+                        usedLlm = updatedPhraseResult?.usedLlm ?: turn.usedLlm,
+                        llmModelName = updatedPhraseResult?.modelName ?: turn.llmModelName,
+                    )
+                } else {
+                    turn
+                }
+            }
+
             val banner = if (wasUnassigned) {
                 "Assigned meow to ${targetCat.name}"
             } else {
@@ -788,6 +988,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
                     latestTranslation = updatedLatest,
+                    conversation = it.conversation.copy(turns = updatedTurns),
                     statusBanner = banner,
                 )
             }
@@ -841,6 +1042,18 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     latest
                 }
             }
+            val updatedTurns = _uiState.value.conversation.turns.map { turn ->
+                if (turn.clip.id == clipId) {
+                    val newClip = allClipsAfter.firstOrNull { it.id == clipId } ?: turn.clip
+                    turn.copy(
+                        clip = newClip,
+                        usedLlm = updatedPhraseResult?.usedLlm ?: turn.usedLlm,
+                        llmModelName = updatedPhraseResult?.modelName ?: turn.llmModelName,
+                    )
+                } else {
+                    turn
+                }
+            }
             val banner = when {
                 targetCat == null -> "Labeled as '$confirmedIntent' — pick which cat meowed to train their model"
                 metrics.isActive && targetCat.id == activeCat.id ->
@@ -854,6 +1067,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     unassignedClips = unassignedClips,
                     modelMetrics = metrics,
                     latestTranslation = updatedLatest,
+                    conversation = it.conversation.copy(turns = updatedTurns),
                     statusBanner = banner,
                 )
             }
@@ -879,6 +1093,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
             } else {
                 _uiState.value.latestTranslation
             }
+            val updatedTurns = _uiState.value.conversation.turns.filterNot { it.clip.id == clipId }
             _uiState.update {
                 it.copy(
                     clips = refreshed,
@@ -887,6 +1102,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
                     modelMetrics = metrics,
                     voiceIdMetrics = voiceMetrics,
                     latestTranslation = updatedLatest,
+                    conversation = it.conversation.copy(turns = updatedTurns),
                 )
             }
         }
@@ -1168,6 +1384,7 @@ class CatSpeakViewModel(application: Application) : AndroidViewModel(application
         downloadJob?.cancel()
         hybridPhrasingEngine.close()
         recorder.release()
+        liveDetector.release()
         player.stop()
         speechEngine.shutdown()
     }
