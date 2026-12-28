@@ -126,7 +126,7 @@ data class CatSpeakUiState(
 class CatSpeakViewModel(application: Application) : AndroidViewModel(application) {
     private val db = CatSpeakDatabase(application)
     private val clipsDir = File(application.filesDir, "clips").apply { mkdirs() }
-    private val liveDetector = LiveMeowDetector()
+    private val liveDetector = LiveMeowDetector(application)
     private val player = ClipPlayer()
     private val speechEngine = CatSpeechEngine(application)
     private val personalClassifier = PersonalClassifier()

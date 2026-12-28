@@ -28,6 +28,7 @@ data class AcousticAnalysis(
     val burstCount: Int,
     val isTrill: Boolean,
     val featureVector: FloatArray,
+    val activeRmsEnergy: Float = rmsEnergy,
 ) {
     val pitchLabel: String
         get() = when {
@@ -76,6 +77,7 @@ object AudioAnalyzer {
         val trimmedFiltered = filtered.copyOfRange(trimStart, trimEnd)
         val activeDuration = trimmedFiltered.size.toFloat() / sampleRate
 
+        val rawActiveRms = FelineAudioPreprocessor.computeActiveRms(trimmedFiltered, sampleRate)
         if (trimmedFiltered.size < FRAME_SIZE) {
             return AcousticAnalysis(
                 durationSec = totalDuration,
@@ -93,6 +95,7 @@ object AudioAnalyzer {
                 burstCount = 1,
                 isTrill = false,
                 featureVector = FloatArray(36),
+                activeRmsEnergy = rawActiveRms,
             )
         }
 
@@ -140,10 +143,13 @@ object AudioAnalyzer {
             }
             zcrSum += computeZcr(frame)
 
-            // Pitch detection (cat vocal range ~160 Hz - 1550 Hz) on active enhanced frames
+            // Pitch detection using YIN across 85 Hz - 2200 Hz:
+            // Searching down to 85 Hz lets missing-fundamental human voices resolve to their
+            // true low pitch (so the acoustic gate rejects them), while searching up to 2200 Hz
+            // captures high-pitched cat chirps, squeaks, and kitten meows.
             if (enhancedRms >= pitchEnergyGate) {
                 activeFrameCount++
-                val pitch = estimatePitchAutocorr(frame, sampleRate, 160f, 1550f)
+                val pitch = estimatePitchYin(frame, sampleRate, 85f, 2200f)
                 if (pitch > 0f) {
                     val timeSec = (start + FRAME_SIZE / 2f) / sampleRate
                     pitches.add(timeSec to pitch)
@@ -187,7 +193,7 @@ object AudioAnalyzer {
             0f
         }
 
-        val meanPitch = if (pitches.isNotEmpty()) pitches.map { it.second }.average().toFloat() else 0f
+        val meanPitch = computeRobustPitch(pitches)
         val minPitch = pitches.minOfOrNull { it.second } ?: 0f
         val maxPitch = pitches.maxOfOrNull { it.second } ?: 0f
         val pitchSlope = computeSlope(pitches)
@@ -247,6 +253,7 @@ object AudioAnalyzer {
             burstCount = burstCount,
             isTrill = isTrill,
             featureVector = vec,
+            activeRmsEnergy = rawActiveRms,
         )
     }
 
@@ -308,46 +315,112 @@ object AudioAnalyzer {
         return crossings.toFloat() / (frame.size - 1)
     }
 
-    private fun estimatePitchAutocorr(
+    /**
+     * YIN fundamental frequency estimator (cumulative mean normalized difference function
+     * with first-minimum selection and parabolic interpolation).
+     *
+     * Compared to raw autocorrelation, YIN avoids subharmonic octave-halving on cat meows,
+     * handles rapid pitch glides better, and resolves missing-fundamental human voices to
+     * their true low pitch (~85-220 Hz) rather than locking onto a higher harmonic.
+     */
+    private fun estimatePitchYin(
         frame: FloatArray,
         sampleRate: Int,
         minHz: Float,
         maxHz: Float,
+        threshold: Double = 0.28,
     ): Float {
         val minLag = (sampleRate / maxHz).toInt().coerceAtLeast(2)
         val maxLag = (sampleRate / minHz).toInt().coerceAtMost(frame.size / 2)
         if (maxLag <= minLag) return 0f
 
-        var zeroLagEnergy = 0.0
-        for (v in frame) zeroLagEnergy += v * v
-        if (zeroLagEnergy < 1e-6) return 0f
+        val windowLen = frame.size - maxLag
+        if (windowLen < 32) return 0f
 
+        var energy = 0.0
+        for (i in 0 until windowLen) {
+            val v = frame[i].toDouble()
+            energy += v * v
+        }
+        if (energy < 1e-6) return 0f
+
+        val diff = DoubleArray(maxLag + 1)
+        for (tau in 1..maxLag) {
+            var sum = 0.0
+            for (j in 0 until windowLen) {
+                val d = frame[j].toDouble() - frame[j + tau].toDouble()
+                sum += d * d
+            }
+            diff[tau] = sum
+        }
+
+        val cmndf = DoubleArray(maxLag + 1)
+        cmndf[0] = 1.0
+        var runningSum = 0.0
+        for (tau in 1..maxLag) {
+            runningSum += diff[tau]
+            cmndf[tau] = if (runningSum > 1e-12) diff[tau] * tau / runningSum else 1.0
+        }
+
+        // First-minimum selection below threshold prevents subharmonic halving on tonal meows
         var bestLag = -1
-        var bestNormCorr = 0.0
-        for (lag in minLag..maxLag) {
-            var corr = 0.0
-            var e1 = 0.0
-            var e2 = 0.0
-            val n = frame.size - lag
-            for (i in 0 until n) {
-                val a = frame[i].toDouble()
-                val b = frame[i + lag].toDouble()
-                corr += a * b
-                e1 += a * a
-                e2 += b * b
+        var tau = minLag
+        while (tau <= maxLag) {
+            if (cmndf[tau] < threshold) {
+                while (tau + 1 <= maxLag && cmndf[tau + 1] < cmndf[tau]) {
+                    tau++
+                }
+                bestLag = tau
+                break
             }
-            val denom = sqrt(e1 * e2)
-            val norm = if (denom > 1e-9) corr / denom else 0.0
-            if (norm > bestNormCorr) {
-                bestNormCorr = norm
-                bestLag = lag
+            tau++
+        }
+
+        // Gentle fallback for breathy/gliding cat vocalizations with slightly higher aperiodicity
+        if (bestLag < 0) {
+            var minVal = Double.MAX_VALUE
+            var minIdx = -1
+            for (t in minLag..maxLag) {
+                if (cmndf[t] < minVal) {
+                    minVal = cmndf[t]
+                    minIdx = t
+                }
+            }
+            if (minIdx > 0 && minVal < 0.42) {
+                bestLag = minIdx
             }
         }
-        return if (bestLag > 0 && bestNormCorr > 0.42) {
-            sampleRate.toFloat() / bestLag
+
+        if (bestLag <= 0) return 0f
+
+        // Parabolic interpolation for sub-sample accuracy at higher cat pitches (800-2200 Hz)
+        val refinedLag = if (bestLag in (minLag + 1) until maxLag) {
+            val s0 = cmndf[bestLag - 1]
+            val s1 = cmndf[bestLag]
+            val s2 = cmndf[bestLag + 1]
+            val denom = 2.0 * (2.0 * s1 - s2 - s0)
+            if (abs(denom) > 1e-9) {
+                bestLag + ((s2 - s0) / denom).coerceIn(-0.5, 0.5)
+            } else {
+                bestLag.toDouble()
+            }
         } else {
-            0f
+            bestLag.toDouble()
         }
+
+        val hz = (sampleRate / refinedLag).toFloat()
+        return if (hz in minHz..maxHz) hz else 0f
+    }
+
+    private fun computeRobustPitch(points: List<Pair<Float, Float>>): Float {
+        if (points.isEmpty()) return 0f
+        val sorted = points.map { it.second }.sorted()
+        if (sorted.size < 6) {
+            return sorted[sorted.size / 2]
+        }
+        val trim = (sorted.size * 0.15f).toInt().coerceAtLeast(1)
+        val slice = sorted.subList(trim, sorted.size - trim)
+        return slice.average().toFloat()
     }
 
     private fun computeSlope(points: List<Pair<Float, Float>>): Float {

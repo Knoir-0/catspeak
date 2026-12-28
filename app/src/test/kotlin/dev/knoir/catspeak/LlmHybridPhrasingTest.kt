@@ -58,37 +58,53 @@ class LlmHybridPhrasingTest {
         )
         assertEquals(
             "Excuse me, might I trouble you for a treat?",
-            LlmPhrasePromptBuilder.sanitizeOutput("Translation: “Excuse me, might I trouble you for a treat?”\nSecond line ignored."),
+            LlmPhrasePromptBuilder.sanitizeOutput("Cat says: “Excuse me, might I trouble you for a treat?”\nSecond line ignored."),
         )
         assertNull(LlmPhrasePromptBuilder.sanitizeOutput("Here is a cute cat sentence: Feed me!"))
         assertNull(LlmPhrasePromptBuilder.sanitizeOutput("Sure, I can help with that."))
         assertNull(LlmPhrasePromptBuilder.sanitizeOutput("   "))
         assertNull(LlmPhrasePromptBuilder.sanitizeOutput("Meow"))
+        // Rejects degenerate "I am door" / short fragments and leaked prompt scaffolding
+        assertNull(LlmPhrasePromptBuilder.sanitizeOutput("I am door", intent = "Door"))
+        assertNull(LlmPhrasePromptBuilder.sanitizeOutput("I am the balcony.", intent = "Balcony"))
+        assertNull(LlmPhrasePromptBuilder.sanitizeOutput("The cat wants you to open the door."))
+        assertNull(LlmPhrasePromptBuilder.sanitizeOutput("Situation: I want food right now."))
+        assertNull(LlmPhrasePromptBuilder.sanitizeOutput("My 480 Hz meow demands snacks immediately."))
     }
 
     @Test
-    fun promptBuilderIncludesIntentPersonalityAndAcoustics() {
+    fun promptBuilderTranslatesIntentsAndAcousticsIntoNaturalCues() {
         val f = DemoMeowGenerator.generatePresetWav(
             tempFolder.newFile("balcony.wav"),
             DemoMeowGenerator.DemoPreset.CURIOUS_TRILL,
             seed = 12,
         )
         val analysis = AudioAnalyzer.analyzeFile(f)
-        val req = PhraseRequest(
+        val customReq = PhraseRequest(
             intent = "Balcony",
             analysis = analysis,
             personality = CatPersonality.GREMLIN,
             catName = "Mochi",
             hourOfDay = 23,
+            recentPhrases = listOf("WAIT A SECOND. What is THAT?!"),
         )
 
         val sys = LlmPhrasePromptBuilder.buildSystemInstruction(CatPersonality.GREMLIN)
-        val user = LlmPhrasePromptBuilder.buildUserPrompt(req)
+        val customUser = LlmPhrasePromptBuilder.buildUserPrompt(customReq)
 
         assertTrue(sys.contains("Gremlin"))
-        assertTrue(user.contains("Mochi"))
-        assertTrue(user.contains("Balcony"))
-        assertTrue(user.contains("late night"))
-        assertFalse(user.isBlank())
+        assertTrue(sys.contains("Situation:"))
+        assertTrue(sys.contains("Cat says:"))
+        assertTrue(customUser.contains("Balcony"))
+        assertTrue(customUser.contains("late night"))
+        assertTrue(customUser.contains("Say something fresh"))
+        assertFalse(customUser.contains("Hz", ignoreCase = true))
+        assertFalse(customUser.contains("Mochi"))
+
+        val doorUser = LlmPhrasePromptBuilder.buildUserPrompt(
+            customReq.copy(intent = "Door", recentPhrases = emptyList()),
+        )
+        assertTrue(doorUser.contains("open a closed door"))
+        assertFalse(doorUser.contains("Intent: Door"))
     }
 }

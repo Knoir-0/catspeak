@@ -1,7 +1,9 @@
 package dev.knoir.catspeak.audio
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import dev.knoir.catspeak.ml.AcousticAnalysis
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 enum class ConversationSensitivity(
@@ -23,21 +26,21 @@ enum class ConversationSensitivity(
 ) {
     QUIET(
         displayName = "Quiet",
-        startMultiplier = 2.2f,
-        minStartRms = 0.006f,
-        endMultiplier = 1.4f,
+        startMultiplier = 2.0f,
+        minStartRms = 0.0040f,
+        endMultiplier = 1.35f,
     ),
     NORMAL(
         displayName = "Normal",
-        startMultiplier = 2.7f,
-        minStartRms = 0.010f,
-        endMultiplier = 1.55f,
+        startMultiplier = 2.4f,
+        minStartRms = 0.0065f,
+        endMultiplier = 1.50f,
     ),
     NOISY(
         displayName = "Noisy",
-        startMultiplier = 3.5f,
-        minStartRms = 0.020f,
-        endMultiplier = 1.9f,
+        startMultiplier = 3.2f,
+        minStartRms = 0.014f,
+        endMultiplier = 1.85f,
     );
 
     fun next(): ConversationSensitivity {
@@ -56,12 +59,12 @@ data class MeowGateResult(
  * and low-pitched non-feline sounds before saving or translating a live-clipped candidate.
  */
 object MeowAcousticGate {
-    const val MIN_ACTIVE_DURATION_SEC = 0.075f
-    const val MAX_ACTIVE_DURATION_SEC = 3.8f
-    const val MIN_FELINE_PITCH_HZ = 205f
-    const val MAX_FELINE_PITCH_HZ = 1550f
-    const val MIN_VOICED_RATIO = 0.20f
-    const val MIN_RMS_ENERGY = 0.0035f
+    const val MIN_ACTIVE_DURATION_SEC = 0.065f
+    const val MAX_ACTIVE_DURATION_SEC = 4.2f
+    const val MIN_FELINE_PITCH_HZ = 235f
+    const val MAX_FELINE_PITCH_HZ = 2150f
+    const val MIN_VOICED_RATIO = 0.18f
+    const val MIN_RMS_ENERGY = 0.0025f
 
     fun evaluate(analysis: AcousticAnalysis): MeowGateResult {
         if (analysis.activeDurationSec < MIN_ACTIVE_DURATION_SEC) {
@@ -70,17 +73,20 @@ object MeowAcousticGate {
         if (analysis.activeDurationSec > MAX_ACTIVE_DURATION_SEC) {
             return MeowGateResult(false, "Too long (${"%.1f".format(analysis.activeDurationSec)}s)")
         }
-        if (analysis.rmsEnergy < MIN_RMS_ENERGY) {
+        val effectiveRms = maxOf(analysis.activeRmsEnergy, analysis.rmsEnergy)
+        if (effectiveRms < MIN_RMS_ENERGY) {
             return MeowGateResult(false, "Too quiet")
         }
         if (analysis.voicedRatio < MIN_VOICED_RATIO) {
             return MeowGateResult(false, "Unvoiced room noise")
         }
         if (analysis.meanPitchHz < MIN_FELINE_PITCH_HZ || analysis.meanPitchHz > MAX_FELINE_PITCH_HZ) {
-            return MeowGateResult(
-                false,
-                "Pitch outside cat range (${analysis.meanPitchHz.toInt()} Hz)",
-            )
+            val detail = if (analysis.meanPitchHz >= 80f && analysis.meanPitchHz < MIN_FELINE_PITCH_HZ) {
+                "Human/low voice (${analysis.meanPitchHz.toInt()} Hz)"
+            } else {
+                "Pitch outside cat range (${analysis.meanPitchHz.toInt()} Hz)"
+            }
+            return MeowGateResult(false, detail)
         }
         return MeowGateResult(true, null)
     }
@@ -210,7 +216,7 @@ class LiveMeowSegmenter(
                 return SegmenterStepResult(bandRms, amplitude, isCapturing = true, isGated = false, completedClip = null)
             } else {
                 // Adapt ambient in-band room noise floor gently when idle
-                noiseFloorRms = (noiseFloorRms * 0.96f + bandRms * 0.04f).coerceIn(0.0012f, 0.04f)
+                noiseFloorRms = (noiseFloorRms * 0.96f + bandRms * 0.04f).coerceIn(0.0008f, 0.04f)
                 appendPreRoll(chunk)
                 return SegmenterStepResult(bandRms, amplitude, isCapturing = false, isGated = false, completedClip = null)
             }
@@ -308,15 +314,20 @@ class LiveMeowSegmenter(
     }
 
     companion object {
-        private const val MIN_IN_BAND_RATIO = 0.15f
+        private const val MIN_IN_BAND_RATIO = 0.12f
     }
 }
 
 /**
  * Foreground microphone listener that continuously streams 16 kHz mono PCM through
  * [LiveMeowSegmenter] and dispatches clipped candidate vocalizations.
+ *
+ * Prefers [MediaRecorder.AudioSource.UNPROCESSED] when supported by the device so OEM
+ * speech-oriented noise suppression does not attenuate cat meows as "background noise".
  */
-class LiveMeowDetector {
+class LiveMeowDetector(
+    private val context: Context? = null,
+) {
     private var audioRecord: AudioRecord? = null
     private var listeningJob: Job? = null
     private val segmenter = LiveMeowSegmenter()
@@ -349,6 +360,37 @@ class LiveMeowDetector {
     }
 
     @SuppressLint("MissingPermission")
+    private fun createAudioRecord(bufferSize: Int): Pair<AudioRecord, Int>? {
+        val supportsUnprocessed = context
+            ?.getSystemService(AudioManager::class.java)
+            ?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+
+        val candidates = buildList {
+            if (supportsUnprocessed) add(MediaRecorder.AudioSource.UNPROCESSED)
+            add(MediaRecorder.AudioSource.CAMCORDER)
+            add(MediaRecorder.AudioSource.MIC)
+        }
+
+        for (source in candidates) {
+            val recorder = runCatching {
+                AudioRecord(
+                    source,
+                    WavUtils.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize,
+                )
+            }.getOrNull() ?: continue
+
+            if (recorder.state == AudioRecord.STATE_INITIALIZED) {
+                return recorder to source
+            }
+            recorder.release()
+        }
+        return null
+    }
+
+    @SuppressLint("MissingPermission")
     fun start(
         scope: CoroutineScope,
         sensitivity: ConversationSensitivity = ConversationSensitivity.NORMAL,
@@ -364,16 +406,15 @@ class LiveMeowDetector {
             return Result.failure(IllegalStateException("AudioRecord buffer size unavailable ($minBuf)"))
         }
         val bufferSize = maxOf(minBuf * 2, 4096)
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            WavUtils.SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferSize,
-        )
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            return Result.failure(IllegalStateException("Microphone initialization failed"))
+        val (recorder, activeSource) = createAudioRecord(bufferSize)
+            ?: return Result.failure(IllegalStateException("Microphone initialization failed"))
+
+        // UNPROCESSED bypasses HAL AGC/NS and typically outputs ~8-12 dB quieter raw PCM;
+        // apply a clean linear pre-gain so quiet cat vocalizations trigger and play back audibly.
+        val inputGain = if (activeSource == MediaRecorder.AudioSource.UNPROCESSED) {
+            UNPROCESSED_INPUT_GAIN
+        } else {
+            1.0f
         }
 
         segmenter.reset()
@@ -394,6 +435,12 @@ class LiveMeowDetector {
             while (isActive && _isListening.value) {
                 val read = recorder.read(readBuf, 0, readBuf.size)
                 if (read > 0) {
+                    if (inputGain != 1.0f) {
+                        for (i in 0 until read) {
+                            val boosted = (readBuf[i] * inputGain).roundToInt()
+                            readBuf[i] = boosted.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        }
+                    }
                     val step = segmenter.processChunk(readBuf, read)
                     _amplitude.value = step.amplitude
                     _isCapturingMeow.value = step.isCapturing
@@ -435,5 +482,6 @@ class LiveMeowDetector {
 
     companion object {
         const val WAVEFORM_BAR_COUNT = 28
+        private const val UNPROCESSED_INPUT_GAIN = 2.5f
     }
 }

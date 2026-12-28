@@ -24,6 +24,7 @@ data class PhraseRequest(
     val catName: String,
     val hourOfDay: Int = 12,
     val seed: Int = (analysis.durationSec * 1000).toInt(),
+    val recentPhrases: List<String> = emptyList(),
 )
 
 data class PhraseResult(
@@ -32,55 +33,201 @@ data class PhraseResult(
     val modelName: String? = null,
 )
 
+private data class PairedStyleExample(
+    val situation: String,
+    val tone: String,
+    val time: String,
+    val line: String,
+)
+
 /**
  * Prompt construction and output guardrails for small on-device LiteRT-LM models.
  * Pure Kotlin so it is fast and straightforward to unit-test without Android runtime.
  */
 object LlmPhrasePromptBuilder {
+    fun describeIntent(intent: String): String = when (intent.trim().lowercase()) {
+        "hungry" -> "The cat is hungry and wants food right now."
+        "door" -> "The cat wants you to open a closed door."
+        "attention" -> "The cat wants petting, affection, and your attention."
+        "play" -> "The cat wants to play and chase a toy."
+        "annoyed" -> "The cat is annoyed and wants you to stop bothering it."
+        "greeting" -> "The cat is happily greeting you."
+        "curious" -> "The cat is curious about something interesting nearby."
+        else -> "The cat is meowing about ${intent.trim()} and wants you to do something about it."
+    }
+
+    fun describeTone(analysis: AcousticAnalysis): String {
+        val loudness = when (analysis.urgencyLabel) {
+            "Urgent" -> "loud and demanding"
+            "Clear" -> "clear and insistent"
+            else -> "soft and gentle"
+        }
+        val delivery = when {
+            analysis.isTrill -> "friendly trill"
+            analysis.burstCount >= 3 -> "rapid chattering chirps"
+            analysis.burstCount == 2 -> "repeated double meow"
+            analysis.pitchSlopeHzPerSec > 90f -> "questioning, rising meow"
+            analysis.pitchSlopeHzPerSec < -90f -> "grumpy, falling yowl"
+            analysis.activeDurationSec >= 1.1f -> "long drawn-out wail"
+            analysis.activeDurationSec <= 0.35f -> "short quick chirp"
+            else -> "steady meow"
+        }
+        return "$loudness, $delivery"
+    }
+
+    fun describeTime(hourOfDay: Int): String = when (hourOfDay) {
+        in 22..23, in 0..4 -> "late night"
+        in 5..9 -> "morning"
+        in 10..15 -> "afternoon"
+        in 16..19 -> "evening"
+        else -> "night"
+    }
+
+    private fun pairedExamplesFor(personality: CatPersonality): List<PairedStyleExample> = when (personality) {
+        CatPersonality.DRAMATIC -> listOf(
+            PairedStyleExample(
+                situation = "The cat is hungry and wants food right now.",
+                tone = "loud and demanding, long drawn-out wail",
+                time = "morning",
+                line = "I can see the bottom of the bowl. This is a humanitarian crisis.",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants you to open a closed door.",
+                tone = "clear and insistent, repeated double meow",
+                time = "afternoon",
+                line = "A closed door is a personal insult. Open it at once.",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants petting, affection, and your attention.",
+                tone = "soft and gentle, steady meow",
+                time = "evening",
+                line = "Drop everything. Chin scratches are overdue.",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants to play and chase a toy.",
+                tone = "clear and insistent, rapid chattering chirps",
+                time = "late night",
+                line = "Midnight has struck. Summon the feather wand at once!",
+            ),
+        )
+        CatPersonality.POLITE -> listOf(
+            PairedStyleExample(
+                situation = "The cat is hungry and wants food right now.",
+                tone = "clear and insistent, steady meow",
+                time = "morning",
+                line = "Excuse me, would you terribly mind refilling my bowl at your earliest convenience?",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants you to open a closed door.",
+                tone = "soft and gentle, repeated double meow",
+                time = "afternoon",
+                line = "Pardon me, doorman—could you kindly open this door so I may pass?",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants petting, affection, and your attention.",
+                tone = "soft and gentle, friendly trill",
+                time = "evening",
+                line = "Hello there—might you spare a moment for some gentle head scratches?",
+            ),
+            PairedStyleExample(
+                situation = "The cat is annoyed and wants you to stop bothering it.",
+                tone = "clear and insistent, grumpy, falling yowl",
+                time = "night",
+                line = "Respectfully, I would prefer a bit of personal space right now.",
+            ),
+        )
+        CatPersonality.GREMLIN -> listOf(
+            PairedStyleExample(
+                situation = "The cat is hungry and wants food right now.",
+                tone = "loud and demanding, long drawn-out wail",
+                time = "morning",
+                line = "SNACKS. NOW. Open the shiny can or the mug hits the floor.",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants you to open a closed door.",
+                tone = "loud and demanding, repeated double meow",
+                time = "afternoon",
+                line = "LET ME IN. Actually let me out. Actually just hold the door open.",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants to play and chase a toy.",
+                tone = "clear and insistent, rapid chattering chirps",
+                time = "late night",
+                line = "ZOOMIES ACTIVATED. Unleash the string before I parkour off the couch!",
+            ),
+            PairedStyleExample(
+                situation = "The cat is curious about something interesting nearby.",
+                tone = "soft and gentle, questioning, rising meow",
+                time = "evening",
+                line = "WAIT A SECOND. What is in that bag and why isn't my face in it?",
+            ),
+        )
+        CatPersonality.LITERAL -> listOf(
+            PairedStyleExample(
+                situation = "The cat is hungry and wants food right now.",
+                tone = "loud and demanding, steady meow",
+                time = "morning",
+                line = "I am hungry and would like food.",
+            ),
+            PairedStyleExample(
+                situation = "The cat wants you to open a closed door.",
+                tone = "clear and insistent, repeated double meow",
+                time = "afternoon",
+                line = "Please open this closed door for me.",
+            ),
+        )
+    }
+
     fun buildSystemInstruction(personality: CatPersonality): String {
         val personaDesc = when (personality) {
-            CatPersonality.DRAMATIC -> "over-the-top theatrical royalty, dramatic and indignant"
-            CatPersonality.POLITE -> "extremely courteous, gentle, and distinguished"
+            CatPersonality.DRAMATIC -> "over-the-top theatrical royalty, dramatic, indignant, and witty"
+            CatPersonality.POLITE -> "extremely courteous, gentle, refined, and charmingly formal"
             CatPersonality.GREMLIN -> "chaotic, hyperactive 3 AM gremlin energy with occasional ALL CAPS"
-            CatPersonality.LITERAL -> "plain, concise acoustic description"
+            CatPersonality.LITERAL -> "plain, direct, and concise"
         }
-        val examples = PhrasingEngine.styleExamplesFor(personality)
-            .joinToString("\n") { "- $it" }
+        val examplesBlock = pairedExamplesFor(personality).joinToString("\n") { ex ->
+            "Situation: ${ex.situation} | Tone: ${ex.tone} | Time: ${ex.time}\nCat says: ${ex.line}"
+        }
 
         return """
-            You translate a cat's meow into a single cute first-person sentence spoken by the cat.
-            Voice: ${personality.displayName} ($personaDesc).
-            Style examples:
-            $examples
+            You are a house cat talking directly to your human in English.
+            Personality: ${personality.displayName} — $personaDesc.
+            Write ONE short, natural first-person line spoken by the cat (5 to 18 words) that matches the situation and personality.
             Rules:
-            - Output ONLY one short sentence (6 to 20 words).
-            - Speak in first person ("I", "me", "my").
-            - No quotation marks, no emojis, no labels, no preamble, no explanation.
+            - Speak as the cat directly to your human ("I", "me", "my", "you").
+            - Output ONLY the cat's line. No quotes, no emojis, no labels, no preamble, no stage directions.
+            - Never say "I am <object>" or repeat metadata words like "Situation" or "Tone".
+
+            Examples:
+            $examplesBlock
         """.trimIndent()
     }
 
     fun buildUserPrompt(request: PhraseRequest): String {
-        val timeContext = when (request.hourOfDay) {
-            in 22..23, in 0..4 -> "late night"
-            in 5..9 -> "morning / breakfast time"
-            in 10..15 -> "afternoon"
-            in 16..19 -> "evening / dinner time"
-            else -> "night"
-        }
-        val traits = buildList {
-            add(request.analysis.urgencyLabel.lowercase())
-            add(request.analysis.pitchLabel.lowercase())
-            add(request.analysis.contourLabel.lowercase())
-            if (request.analysis.burstCount >= 2) add("${request.analysis.burstCount} bursts")
-        }.joinToString(", ")
+        val situation = describeIntent(request.intent)
+        val tone = describeTone(request.analysis)
+        val time = describeTime(request.hourOfDay)
+        val avoid = request.recentPhrases
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .takeLast(2)
 
-        return "Cat: ${request.catName}. Intent: ${request.intent}. Time: $timeContext. Meow sound: $traits. Translate into one sentence:"
+        return buildString {
+            append("Situation: ").append(situation)
+            append(" | Tone: ").append(tone)
+            append(" | Time: ").append(time)
+            if (avoid.isNotEmpty()) {
+                append("\nSay something fresh and different from: ")
+                append(avoid.joinToString(" / ") { "\"$it\"" })
+            }
+            append("\nCat says:")
+        }
     }
 
     private val THINK_BLOCK_REGEX = Regex("<think>.*?</think>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val UNCLOSED_THINK_REGEX = Regex("<think>.*", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val LEADING_LABEL_REGEX = Regex(
-        "^(translation|cat|meow|response|output|answer|quote)\\s*[:\\-]\\s*",
+        "^(cat\\s+says|translation|cat|meow|response|output|answer|quote|line)\\s*[:\\-]\\s*",
         RegexOption.IGNORE_CASE,
     )
     private val META_PREFIXES = listOf(
@@ -93,13 +240,21 @@ object LlmPhrasePromptBuilder {
         "as an ai",
         "i cannot",
         "i can't",
+        "the cat ",
+        "situation:",
+        "tone:",
     )
+    private val PROMPT_LEAK_REGEX = Regex(
+        "\\b(situation\\s*:|tone\\s*:|cat\\s+says\\s*:|\\d+\\s*hz)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ADJECTIVE_INTENTS = setOf("hungry", "annoyed", "curious")
 
     /**
      * Cleans raw LLM output into a single crisp sentence, or returns `null` if the
      * output is unusable (so the hybrid engine can seamlessly fall back to PhrasingEngine).
      */
-    fun sanitizeOutput(raw: String): String? {
+    fun sanitizeOutput(raw: String, intent: String? = null): String? {
         var cleaned = raw
             .replace(THINK_BLOCK_REGEX, "")
             .replace(UNCLOSED_THINK_REGEX, "")
@@ -121,13 +276,24 @@ object LlmPhrasePromptBuilder {
             .trim('"', '“', '”', '\'', '`')
             .trim()
 
-        if (cleaned.length !in 8..220) return null
+        if (cleaned.length !in 14..220) return null
 
         val lower = cleaned.lowercase()
         if (META_PREFIXES.any { lower.startsWith(it) }) return null
+        if (PROMPT_LEAK_REGEX.containsMatchIn(cleaned)) return null
 
         val wordCount = cleaned.split(Regex("\\s+")).count { it.isNotBlank() }
-        if (wordCount < 2 || wordCount > 36) return null
+        if (wordCount < 4 || wordCount > 32) return null
+
+        // Catch degenerate "I am door" / "I'm balcony" echoes for non-adjective intents
+        val normalizedIntent = intent?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (normalizedIntent != null && normalizedIntent !in ADJECTIVE_INTENTS) {
+            val literalEcho = Regex(
+                "^i(?:'m| am)\\s+(?:a\\s+|the\\s+)?${Regex.escape(normalizedIntent)}[.!?]*$",
+                RegexOption.IGNORE_CASE,
+            )
+            if (literalEcho.matches(cleaned)) return null
+        }
 
         return cleaned
     }
@@ -143,6 +309,7 @@ class HybridPhrasingEngine(private val context: Context) {
     private var loadedModelId: String? = null
     private var engine: Engine? = null
     private var activeBackendName: String? = null
+    private val recentByPersonality = mutableMapOf<CatPersonality, ArrayDeque<String>>()
 
     val isModelLoaded: Boolean
         get() = engine != null
@@ -189,12 +356,26 @@ class HybridPhrasingEngine(private val context: Context) {
             try {
                 val generated = engineMutex.withLock {
                     val activeEngine = ensureEngineLoadedLocked(selectedModel) ?: return@withLock null
-                    runInferenceLocked(activeEngine, selectedModel, request)
+                    val recent = request.recentPhrases.ifEmpty {
+                        recentByPersonality[request.personality]?.toList().orEmpty()
+                    }
+                    val enrichedRequest = if (recent.isNotEmpty() && request.recentPhrases.isEmpty()) {
+                        request.copy(recentPhrases = recent)
+                    } else {
+                        request
+                    }
+                    val raw = runInferenceLocked(activeEngine, selectedModel, enrichedRequest)
+                    val sanitized = raw?.let { LlmPhrasePromptBuilder.sanitizeOutput(it, request.intent) }
+                    if (sanitized != null) {
+                        val history = recentByPersonality.getOrPut(request.personality) { ArrayDeque() }
+                        history.addLast(sanitized)
+                        while (history.size > MAX_RECENT_PHRASES) history.removeFirst()
+                    }
+                    sanitized
                 }
-                val sanitized = generated?.let { LlmPhrasePromptBuilder.sanitizeOutput(it) }
-                if (sanitized != null) {
+                if (generated != null) {
                     PhraseResult(
-                        text = sanitized,
+                        text = generated,
                         usedLlm = true,
                         modelName = selectedModel.displayName,
                     )
@@ -288,9 +469,9 @@ class HybridPhrasingEngine(private val context: Context) {
         val conversationConfig = ConversationConfig(
             systemInstruction = systemInstruction,
             samplerConfig = SamplerConfig(
-                topK = 40,
-                topP = 0.92,
-                temperature = 0.85,
+                topK = 35,
+                topP = 0.90,
+                temperature = 0.72,
             ),
         )
         val userPrompt = LlmPhrasePromptBuilder.buildUserPrompt(request)
@@ -334,8 +515,9 @@ class HybridPhrasingEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "HybridPhrasingEngine"
-        private const val MAX_CONTEXT_TOKENS = 512
+        private const val MAX_CONTEXT_TOKENS = 768
         private const val MAX_OUTPUT_TOKENS = 48
+        private const val MAX_RECENT_PHRASES = 3
         private const val INFERENCE_TIMEOUT_MS = 10_000L
     }
 }

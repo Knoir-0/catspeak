@@ -122,10 +122,10 @@ data class NormalizedAudio(
  */
 object FelineAudioPreprocessor {
     const val DEFAULT_LOW_CUT_HZ = 210f
-    const val DEFAULT_HIGH_CUT_HZ = 3800f
+    const val DEFAULT_HIGH_CUT_HZ = 5200f
     const val DEFAULT_TARGET_RMS = 0.11f
-    const val DEFAULT_MAX_GAIN = 8.0f
-    const val DEFAULT_MIN_SIGNAL_RMS = 0.0025f
+    const val DEFAULT_MAX_GAIN = 12.0f
+    const val DEFAULT_MIN_SIGNAL_RMS = 0.0015f
     const val DEFAULT_PEAK_CEILING = 0.92f
 
     /**

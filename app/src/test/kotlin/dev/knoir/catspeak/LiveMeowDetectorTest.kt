@@ -285,6 +285,92 @@ class LiveMeowDetectorTest {
         assertTrue("Expected detected pitch near 640 Hz, got ${analysis.meanPitchHz}", analysis.meanPitchHz in 560f..720f)
     }
 
+    @Test
+    fun meowAcousticGateRejectsHarmonicHumanMaleAndFemaleSpeech() {
+        val sr = WavUtils.SAMPLE_RATE
+        val durationSamples = (sr * 0.7f).toInt()
+
+        // Harmonic male voice at 125 Hz (has strong 250/375/500 Hz harmonics above the 210 Hz HPF)
+        val maleVoice = FloatArray(durationSamples) { i ->
+            val t = i.toDouble() / sr
+            val sig = 0.45 * sin(2.0 * PI * 125.0 * t) +
+                0.35 * sin(2.0 * PI * 250.0 * t) +
+                0.25 * sin(2.0 * PI * 375.0 * t) +
+                0.15 * sin(2.0 * PI * 500.0 * t)
+            (sig * 0.35).toFloat()
+        }
+        val maleAnalysis = AudioAnalyzer.analyzeSamples(maleVoice, sr)
+        val maleGate = MeowAcousticGate.evaluate(maleAnalysis)
+        assertFalse(
+            "Harmonic 125 Hz male voice should be rejected (detected pitch=${maleAnalysis.meanPitchHz} Hz)",
+            maleGate.passed,
+        )
+
+        // Harmonic female voice at 195 Hz (has strong 390/585 Hz harmonics)
+        val femaleVoice = FloatArray(durationSamples) { i ->
+            val t = i.toDouble() / sr
+            val sig = 0.50 * sin(2.0 * PI * 195.0 * t) +
+                0.35 * sin(2.0 * PI * 390.0 * t) +
+                0.20 * sin(2.0 * PI * 585.0 * t)
+            (sig * 0.35).toFloat()
+        }
+        val femaleAnalysis = AudioAnalyzer.analyzeSamples(femaleVoice, sr)
+        val femaleGate = MeowAcousticGate.evaluate(femaleAnalysis)
+        assertFalse(
+            "Harmonic 195 Hz female voice should be rejected (detected pitch=${femaleAnalysis.meanPitchHz} Hz)",
+            femaleGate.passed,
+        )
+    }
+
+    @Test
+    fun meowAcousticGateAcceptsHighPitchedChirpAndGlidingMeow() {
+        val sr = WavUtils.SAMPLE_RATE
+        val rng = Random(77)
+
+        // High-pitched 1750 Hz kitten/cat squeak chirp (0.25s)
+        val highChirpSamples = (sr * 0.25f).toInt()
+        val highChirp = FloatArray(highChirpSamples) { i ->
+            val t = i.toDouble() / sr
+            val sig = 0.70 * sin(2.0 * PI * 1750.0 * t) + 0.30 * sin(2.0 * PI * 3500.0 * t)
+            (sig * 0.22).toFloat()
+        }
+        val highAnalysis = AudioAnalyzer.analyzeSamples(highChirp, sr)
+        val highGate = MeowAcousticGate.evaluate(highAnalysis)
+        assertTrue(
+            "High-pitched 1750 Hz cat chirp should pass gate, got: ${highGate.reason} " +
+                "(pitch=${highAnalysis.meanPitchHz}, voiced=${highAnalysis.voicedRatio})",
+            highGate.passed,
+        )
+        assertTrue(
+            "Expected high chirp pitch near 1750 Hz, got ${highAnalysis.meanPitchHz}",
+            highAnalysis.meanPitchHz in 1600f..1900f,
+        )
+
+        // Rapidly gliding, slightly breathy cat meow (420 Hz -> 920 Hz -> 500 Hz over 0.65s)
+        val glideSamples = (sr * 0.65f).toInt()
+        val glideMeow = FloatArray(glideSamples)
+        var phase = 0.0
+        for (i in 0 until glideSamples) {
+            val p = i.toFloat() / glideSamples
+            val f0 = if (p < 0.45f) {
+                420f + (500f * (p / 0.45f))
+            } else {
+                920f - (420f * ((p - 0.45f) / 0.55f))
+            }
+            phase += 2.0 * PI * f0 / sr
+            val harmonic = 0.55 * sin(phase) + 0.30 * sin(2.0 * phase) + 0.15 * sin(3.0 * phase)
+            val breath = (rng.nextDouble() * 2.0 - 1.0) * 0.08
+            glideMeow[i] = ((harmonic + breath) * 0.18).toFloat()
+        }
+        val glideAnalysis = AudioAnalyzer.analyzeSamples(glideMeow, sr)
+        val glideGate = MeowAcousticGate.evaluate(glideAnalysis)
+        assertTrue(
+            "Gliding breathy cat meow should pass gate, got: ${glideGate.reason} " +
+                "(pitch=${glideAnalysis.meanPitchHz}, voiced=${glideAnalysis.voicedRatio})",
+            glideGate.passed,
+        )
+    }
+
     private fun rmsOf(samples: FloatArray, startIdx: Int): Float {
         var sumSq = 0.0
         val count = samples.size - startIdx
